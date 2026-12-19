@@ -14,6 +14,7 @@ FILES = (
     "orchestrator/delegate.py",
     "orchestrator/selftest.py",
     "orchestrator/routes.json",
+    "orchestrator/always-on.md",
     "skills/orchestrator/SKILL.md",
 )
 

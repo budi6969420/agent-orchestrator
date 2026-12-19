@@ -39,12 +39,25 @@ To allow it permanently, add this to `permissions.allow` in `~/.claude/settings.
 
 The installer does not change that file for you.
 
-Claude Code only follows a skill once it has loaded it.
-To make the review before each commit more reliable, add this line to `~/.claude/CLAUDE.md`:
+### Always on
 
-```markdown
-Before any git commit, follow the review step of the orchestrator skill.
+Claude Code decides per request whether to load a skill.
+To use the orchestrator in every chat you open, add this hook to `~/.claude/settings.json`.
+If the file already has `hooks`, merge it into them:
+
+```json
+"hooks": {
+  "SessionStart": [
+    { "hooks": [{ "type": "command", "command": "cat ~/.claude/orchestrator/always-on.md" }] }
+  ]
+}
 ```
+
+Say "no orchestrator" to turn it off for one chat.
+Changes are still reviewed before a commit unless you decline that too.
+Subagents start without this instruction.
+Forks inherit it, but it tells them to ignore it.
+Do not put it in `CLAUDE.md` instead: most subagents read that file and would start delegating too.
 
 ## Use
 
