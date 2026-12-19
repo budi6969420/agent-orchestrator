@@ -1,4 +1,4 @@
-"""Zero-quota tests for delegate.py. Fake `codex` and `agy` commands are put first on PATH."""
+"""Zero-quota tests for delegate.py. Fake `codex`, `agy` and `claude` commands are put first on PATH."""
 import json
 import os
 import subprocess
@@ -30,6 +30,9 @@ if args == ["app-server"]:
     sys.exit()
 if args == ["usage"]:
     print(os.environ.get("STUB_USAGE", "")); sys.exit()
+if name == "claude":
+    assert args == ["--safe-mode", "-p", "/usage"] and "ANTHROPIC_API_KEY" not in os.environ
+    sys.stdout.buffer.write(os.environ["STUB_CLAUDE"].encode()); sys.exit()
 prompt = args[args.index("-p") + 1] if "-p" in args else sys.stdin.buffer.read().decode()
 answer, error, code = "done", "", 0
 if mode == "quota_word": answer = "I fixed the quota check, it returned 429 and rate limit errors"
@@ -74,7 +77,7 @@ class Sandbox:
         self.bin.mkdir()
         self.cwd.mkdir()
         (self.bin / "stub.py").write_text(STUB, encoding="utf-8")
-        for name in CODEX_FIRST:
+        for name in (*CODEX_FIRST, "claude"):
             if os.name == "nt":
                 (self.bin / f"{name}.cmd").write_text(f'@"{sys.executable}" "%~dp0stub.py" {name} %*\n')
             else:
@@ -84,7 +87,7 @@ class Sandbox:
         self.env = {
             **os.environ, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
             "ORCH_ROUTES": str(self.tmp / "routes.json"), "ORCH_COOLDOWNS": str(self.cooldowns),
-            "ORCH_LOG_DIR": str(self.logs), "OPENAI_API_KEY": "x",
+            "ORCH_LOG_DIR": str(self.logs), "OPENAI_API_KEY": "x", "ANTHROPIC_API_KEY": "x",
             **dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(self.tmp)),
             "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
             "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
@@ -108,7 +111,7 @@ class Sandbox:
         except ValueError:
             raise AssertionError(f"no JSON on stdout: {out!r} {err.decode(errors='replace')[-800:]}")
 
-    def start(self, *args, codex="ok", agy="ok", ranks=CODEX_FIRST, task=WRITE, timeout=30, edit=None, usage="", codex_used=""):
+    def start(self, *args, codex="ok", agy="ok", ranks=CODEX_FIRST, task=WRITE, timeout=30, edit=None, usage="", codex_used="", claude=""):
         cfg = json.loads((HERE / "routes.json").read_text(encoding="utf-8-sig"))
         cfg.update(timeout_seconds=timeout, max_output_chars=6000, cooldown_minutes=60, agy_min_remaining_pct=10, codex_min_remaining_pct=5)
         cfg["routes"][task] = ranks
@@ -119,7 +122,8 @@ class Sandbox:
         return subprocess.Popen(
             [sys.executable, str(HERE / "delegate.py"), *args],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env={**self.env, "STUB_CODEX": codex, "STUB_AGY": agy, "STUB_USAGE": usage, "STUB_CODEX_USED": codex_used},
+            env={**self.env, "STUB_CODEX": codex, "STUB_AGY": agy, "STUB_USAGE": usage, "STUB_CODEX_USED": codex_used,
+                 "STUB_CLAUDE": claude},
         )
 
     def cooldown_left(self):
@@ -389,6 +393,47 @@ def dry_run_and_status(s):
     assert list(s.run("--dry-run", edit=codex_only)[1]["engines"]) == ["codex"]
 
 
+def usage_shows_every_account(s):
+    claude = (
+        "You are currently using your subscription\n\n"
+        "Current session: 50% used \u00b7 44m of 5h \u00b7 resets Dec 20, 2:10am (Europe/Berlin)\n"
+        "Current week (all models): 73% used \u00b7 day 5 of 7 \u00b7 resets Dec 22, 2pm (Europe/Berlin)\n"
+        "Current week (Sonnet only): 99% used\n\n"
+        "What's contributing to your usage?\n  78%  Start fresh\n  Top skills: /x 3%\n"
+    )
+
+    def show(**options):
+        out, err = (p := s.start("--usage", codex_used="99", **options)).communicate()
+        assert p.returncode == 0, err
+        return out.decode().replace("\r\n", "\n")
+
+    def bar(cells):
+        return "\u2588" * cells + "\u2591" * (20 - cells)
+
+    codex = f"{bar(1)}    1% left   resets {d.short_date(1800000000)}"
+    assert show(claude=claude, agy="auth") == (
+        f"Claude\n  5h            {bar(10)}   50% left   resets Dec 20, 2:10am\n"
+        f"  week          {bar(5)}   27% left   resets Dec 22, 2pm\n  Sonnet only   {bar(1)}    1% left\n\n"
+        f"Codex\n  week          {codex}\n\nAntigravity\n  not signed in - run: agy login\n"
+    )
+    out = show(usage="Gemini models  weekly  40% left\n\nGPT models  3 left")
+    assert out.startswith("Claude\n  could not read usage") and f"Codex\n  week   {codex}\n" in out, out
+    assert out.endswith("Antigravity\n  Gemini models  weekly  40% left\n  GPT models  3 left\n"), out
+    for name in ("claude", "codex"):
+        for file in s.bin.glob(f"{name}*"):
+            file.unlink()
+    s.env["PATH"] = str(s.bin)
+    assert show(agy="auth") == (
+        "Claude\n  not installed\n\nCodex\n  not installed\n\nAntigravity\n  not signed in - run: agy login\n"
+    )
+
+
+def short_dates(s):
+    assert d.short_date(None) == ""
+    for at, expected in ((datetime(2026, 12, 20, 0, 5), "Dec 20, 12:05am"), (datetime(2026, 12, 3, 12), "Dec 3, 12pm")):
+        assert d.short_date(at.timestamp()) == expected, d.short_date(at.timestamp())
+
+
 CASES = [
     first_choice_succeeds, rate_limit_cools_down_and_falls_back, rate_limit_uses_the_stated_reset_time,
     reset_time_formats, auth_error_has_no_cooldown, signed_out_agy_is_skipped_before_it_runs,
@@ -401,6 +446,7 @@ CASES = [
     second_write_run_is_refused_until_the_first_is_settled, stopped_run_kills_its_engine_and_keeps_the_marker,
     result_survives_a_deleted_marker, no_fallback_after_a_partial_edit_outside_git,
     corrupt_cooldown_file_is_ignored, missing_binary_is_skipped, bad_config_and_usage_exit_4, dry_run_and_status,
+    usage_shows_every_account, short_dates,
 ]
 
 

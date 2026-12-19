@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Copy the orchestrator and its skill into ~/.claude. Run it again to update.
+"""Copy the orchestrator and its skills into ~/.claude. Run it again to update.
 
 Your own routes.json is never overwritten, and settings.json is never touched.
 """
@@ -16,6 +16,7 @@ FILES = (
     "orchestrator/routes.json",
     "orchestrator/always-on.md",
     "skills/orchestrator/SKILL.md",
+    "skills/quota/SKILL.md",
 )
 
 if sys.version_info < (3, 9):

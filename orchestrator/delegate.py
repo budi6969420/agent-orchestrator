@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -420,24 +421,32 @@ def codex_limits(argv):
                 kill_tree(proc)
 
 
+def codex_windows(spec, show_reset):
+    """Return (remaining percent, length, reset time) per usage window, or [] if codex did not report them."""
+    try:
+        return [
+            (
+                100 - w["usedPercent"],
+                f"{mins // 1440}d" if (mins := w["windowDurationMins"]) % 1440 == 0 else f"{mins // 60}h",
+                show_reset(w["resetsAt"]),
+            )
+            for w in codex_limits([shutil.which(spec["quota_command"][0]), *spec["quota_command"][1:]])
+        ]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+
+
 def quota(cfg, engine):
     """Return (remaining percent or None, explanation). Anything unclear counts as unknown."""
     spec = cfg["engines"][engine]
     if "quota_command" not in spec:
         return None, "unknown: no quota command"
     if spec.get("quota_protocol") == "codex_app_server":
-        try:
-            windows = [
-                (100 - w["usedPercent"], w["windowDurationMins"], stamp(w["resetsAt"]))
-                for w in codex_limits([shutil.which(spec["quota_command"][0]), *spec["quota_command"][1:]])
-            ]
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            windows = []
+        windows = codex_windows(spec, stamp)
         if not windows:
             return None, "unknown: codex did not report its limits"
         return min(windows)[0], ", ".join(
-            f"{left:g}% left of {f'{mins // 1440}d' if mins % 1440 == 0 else f'{mins // 60}h'} limit (resets {reset})"
-            for left, mins, reset in windows
+            f"{left:g}% left of {length} limit (resets {reset})" for left, length, reset in windows
         )
     code, out = probe(cfg, engine, "quota_command")
     if code != 0:
@@ -622,6 +631,66 @@ def status_report(cfg):
     }
 
 
+def short_date(epoch):
+    """Format a time the way `claude -p /usage` does, for example "Dec 20, 2:10am". Codex may send None."""
+    if epoch is None:
+        return ""
+    t = datetime.fromtimestamp(epoch)
+    minutes = f":{t:%M}" if t.minute else ""
+    return f"{t:%b} {t.day}, {t.hour % 12 or 12}{minutes}{'am' if t.hour < 12 else 'pm'}"
+
+
+def claude_windows():
+    """Return the same rows as codex_windows() for the Claude subscription."""
+    try:
+        # From the home directory, so a project's own hooks and settings do not run.
+        # Safe mode, because a user's own skill named "usage" would turn this into a billed prompt.
+        out = run([shutil.which("claude"), "--safe-mode", "-p", "/usage"], Path.home(), 60)[1]
+    except OSError:
+        return []
+    rows = re.findall(r"^Current (session|week)(?: \((.+?)\))?: ([\d.]+)% used(?:.*? resets ([^(\r\n]+))?", out, re.M)
+    return [
+        (100 - float(used), "5h" if kind == "session" else "week" if model in ("", "all models") else model, reset.strip())
+        for kind, model, used, reset in rows
+    ]
+
+
+def account_usage(cfg, name):
+    """Return (remaining percent, label, reset time) rows, or plain lines if there are no numbers to draw."""
+    spec = cfg["engines"].get(name, {})
+    if not shutil.which("claude" if name == "claude" else spec["write"][0]):
+        return ["not installed"]
+    login = "claude auth login" if name == "claude" else spec.get("login_command", f"the {name} login command")
+    if name == "claude":
+        lines = claude_windows()
+    elif probe(cfg, name, "login_check")[0] not in (0, None):
+        return [f"not signed in - run: {login}"]
+    elif spec.get("quota_protocol") == "codex_app_server":
+        lines = [(left, "week" if length == "7d" else length, reset) for left, length, reset in codex_windows(spec, short_date)]
+    else:
+        code, out = probe(cfg, name, "quota_command")
+        lines = [line.rstrip() for line in out.splitlines() if line.strip()] if code == 0 else []
+    return lines or [f"could not read usage - if you are signed out, run: {login}"]
+
+
+def usage_report(cfg):
+    accounts = list(dict.fromkeys(["claude", *cfg["engines"]]))
+    with ThreadPoolExecutor(len(accounts)) as pool:
+        usage = list(pool.map(lambda name: account_usage(cfg, name), accounts))
+    width = max((len(line[1]) for lines in usage for line in lines if isinstance(line, tuple)), default=0)
+    blocks = []
+    for name, lines in zip(accounts, usage):
+        block = [{"claude": "Claude", "codex": "Codex", "agy": "Antigravity"}.get(name, name)]
+        for line in lines:
+            if isinstance(line, tuple):
+                left, label, reset = line
+                bar = ("\u2588" * max(round(left / 5), left > 0)).ljust(20, "\u2591")
+                line = f"{label:<{width}}   {bar}  {left:3.0f}% left" + (f"   resets {reset}" if reset else "")
+            block.append(f"  {line}")
+        blocks.append("\n".join(block))
+    return "\n\n".join(blocks)
+
+
 def clear_cooldown(cfg, engine):
     if engine != "all" and engine not in cfg["engines"]:
         raise UsageError(f"unknown engine '{engine}', expected one of: all, {', '.join(cfg['engines'])}")
@@ -661,6 +730,7 @@ def main(argv=None):
     p.add_argument("--allow-dirty", action="store_true", help="run a write task although the git tree has changes")
     p.add_argument("--dry-run", action="store_true", help="show which engine would be used, without model calls")
     p.add_argument("--status", action="store_true", help="show remaining quota, cooldowns and recent attempts")
+    p.add_argument("--usage", action="store_true", help="show the remaining usage of every account as text, uses no quota")
     p.add_argument("--clear-cooldown", metavar="ENGINE|all")
     p.add_argument("--self-test", action="store_true", help="test routing with fake CLIs, uses no quota")
     code = OK
@@ -672,6 +742,9 @@ def main(argv=None):
         cfg = load_config()
         if args.task_type and args.task_type not in cfg["routes"]:
             raise UsageError(f"unknown task type '{args.task_type}', expected one of: {', '.join(cfg['routes'])}")
+        if args.usage:
+            print(usage_report(cfg))
+            return OK
         if args.clear_cooldown:
             result = clear_cooldown(cfg, args.clear_cooldown)
         elif args.status:

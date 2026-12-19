@@ -3,6 +3,7 @@
 Let Claude Code hand coding subtasks to the other agent CLIs you already pay for, and move on to the next one when a quota runs out.
 
 You keep talking to Claude Code only.
+It answers questions, plans, delegates and checks, and leaves file changes to a delegate or its own subagents, apart from edits of a few lines.
 It sorts each subtask into a type, adds lean-code rules to the prompt, sends it to [OpenAI Codex CLI](https://github.com/openai/codex), [Google Antigravity CLI](https://antigravity.google/docs/cli/reference) (`agy`) or its own subagent, then checks the result before telling you it is done.
 
 - Works with the subscription logins of the official CLIs. It never reads credential files, and it removes API key variables such as `OPENAI_API_KEY` from the environment of every engine it starts.
@@ -28,7 +29,8 @@ python3 ~/.claude/orchestrator/delegate.py --dry-run
 ```
 
 `--self-test` uses fake CLIs and `--dry-run` makes no model calls, so neither costs quota.
-To update, pull and run `install.py` again. It keeps your edited `routes.json`.
+To update, pull and run `install.py` again.
+It keeps your edited `routes.json`.
 
 Claude Code asks for permission each time it delegates.
 To allow it permanently, add this to `permissions.allow` in `~/.claude/settings.json`:
@@ -53,7 +55,7 @@ If the file already has `hooks`, merge it into them:
 }
 ```
 
-Say "no orchestrator" to turn it off for one chat.
+Say "no orchestrator" to have Claude Code do the work itself for that chat.
 Changes are still reviewed before a commit unless you decline that too.
 Subagents start without this instruction.
 Forks inherit it, but it tells them to ignore it.
@@ -72,8 +74,17 @@ You can also ask directly: "get a second opinion from codex on this diff".
 | `windows_or_test_and_debug` | codex, agy, Claude subagent |
 | `code_review_second_opinion` (read-only) | codex, agy, Claude subagent |
 
-A Claude subagent is always available, so engines listed after it are never reached.
+The script stops at a Claude subagent entry, so engines listed after it are never reached.
 Move it down the list if you want them to be.
+
+To see how much of each subscription is left, type `/quota` in Claude Code, or run this in a terminal:
+
+```bash
+python3 ~/.claude/orchestrator/delegate.py --usage
+```
+
+It covers Claude and every engine in `routes.json`, and makes no model calls.
+Only `/quota` costs a little Claude usage, because Claude repeats the output.
 
 You can run the script yourself too:
 
@@ -83,7 +94,7 @@ python3 ~/.claude/orchestrator/delegate.py --status
 python3 ~/.claude/orchestrator/delegate.py --clear-cooldown codex
 ```
 
-It prints one JSON object.
+Apart from `--usage`, it prints one JSON object.
 Exit codes: `0` success, `2` use a Claude subagent, `3` every engine failed, `4` config or usage error.
 
 ## Configure
