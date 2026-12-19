@@ -20,6 +20,14 @@ if args == ["--version"]:
     print(name, "0.0-stub"); sys.exit()
 if args == ["login", "--status"]:
     sys.exit(mode == "auth")
+if args == ["app-server"]:
+    used = os.environ.get("STUB_CODEX_USED")
+    for line in sys.stdin:
+        if used and json.loads(line).get("id") == 2:
+            window = {"usedPercent": int(used), "windowDurationMins": 10080, "resetsAt": 1800000000}
+            print(json.dumps({"id": 2, "result": {"rateLimits": {"primary": None, "secondary": window}}}), flush=True)
+        if not used: sys.exit()
+    sys.exit()
 if args == ["usage"]:
     print(os.environ.get("STUB_USAGE", "")); sys.exit()
 prompt = args[args.index("-p") + 1] if "-p" in args else sys.stdin.buffer.read().decode()
@@ -90,9 +98,9 @@ class Sandbox:
         self.git("add", "-A")
         self.git("commit", "-qm", "init")
 
-    def run(self, *args, codex="ok", agy="ok", ranks=CODEX_FIRST, task=WRITE, prompt="hi", timeout=30, edit=None, usage=""):
+    def run(self, *args, codex="ok", agy="ok", ranks=CODEX_FIRST, task=WRITE, prompt="hi", timeout=30, edit=None, usage="", codex_used=""):
         cfg = json.loads((HERE / "routes.json").read_text(encoding="utf-8-sig"))
-        cfg.update(timeout_seconds=timeout, max_output_chars=6000, cooldown_minutes=60, agy_min_remaining_pct=10)
+        cfg.update(timeout_seconds=timeout, max_output_chars=6000, cooldown_minutes=60, agy_min_remaining_pct=10, codex_min_remaining_pct=5)
         cfg["routes"][task] = ranks
         if edit:
             edit(cfg)
@@ -100,7 +108,7 @@ class Sandbox:
         args = args or ("--task-type", task, "--cwd", str(self.cwd))
         r = subprocess.run(
             [sys.executable, str(HERE / "delegate.py"), *args], input=prompt.encode(), capture_output=True,
-            env={**self.env, "STUB_CODEX": codex, "STUB_AGY": agy, "STUB_USAGE": usage},
+            env={**self.env, "STUB_CODEX": codex, "STUB_AGY": agy, "STUB_USAGE": usage, "STUB_CODEX_USED": codex_used},
         )
         try:
             return r.returncode, json.loads(r.stdout)
@@ -207,6 +215,30 @@ def low_agy_quota_is_skipped(s):
     assert statuses(s.run(ranks=AGY_FIRST, usage="Gemini models  4% used")[1]) == ["success"]
 
 
+def low_codex_quota_is_skipped(s):
+    _, r = s.run(codex_used="96")
+    assert statuses(r) == ["low_quota", "success"] and "4% left of 7d limit" in r["attempts"][0]["reason"], r
+    assert statuses(s.run(codex_used="95")[1]) == ["success"]
+    assert "5% left" in s.run("--status", codex_used="95")[1]["quota"]["codex"]
+
+
+def task_args_apply_to_their_task_only(s):
+    def edit(cfg):
+        cfg["engines"]["codex"]["task_args"] = {WRITE: ["-c", "effort=low"]}
+
+    assert json.loads(s.run(codex="echo", edit=edit)[1]["output"])["args"][-2:] == ["-c", "effort=low"]
+    assert "effort=low" not in json.loads(s.run(codex="echo", edit=edit, task=REVIEW)[1]["output"])["args"]
+
+
+def old_run_files_are_deleted(s):
+    old = s.logs / "runs" / "old.txt"
+    old.parent.mkdir(parents=True)
+    old.write_text("x")
+    os.utime(old, (time.time() - 40 * 86400,) * 2)
+    _, r = s.run()
+    assert not old.exists() and Path(r["output_path"]).exists()
+
+
 def prompt_arrives_intact_and_api_keys_do_not(s):
     prompt = 'line one\nline "two" & %PATH% {cwd} \u00fc'
     got = json.loads(s.run(codex="echo", prompt=prompt)[1]["output"])
@@ -285,10 +317,16 @@ def bad_config_and_usage_exit_4(s):
 
 
 def dry_run_and_status(s):
-    code, r = s.run("--dry-run")
+    code, r = s.run("--dry-run", ranks=CODEX_FIRST)
     assert code == 0 and len(r["routes"]) >= 4 and r["routes"][WRITE]["chosen"] == "codex", r
     assert r["engines"]["agy"]["version"] == "agy 0.0-stub" and not s.logs.exists(), r
     assert s.run("--status")[1]["installed"] == {"codex": True, "agy": True}
+
+    def codex_only(cfg):
+        cfg["routes"] = {task: ["codex"] for task in cfg["routes"]}
+
+    assert s.run("--status", edit=codex_only)[1]["installed"] == {"codex": True}
+    assert list(s.run("--dry-run", edit=codex_only)[1]["engines"]) == ["codex"]
 
 
 CASES = [
@@ -296,7 +334,8 @@ CASES = [
     reset_time_formats, auth_error_has_no_cooldown, signed_out_agy_is_skipped_before_it_runs,
     timeout_kills_the_process_tree, empty_output_is_a_failure,
     answer_mentioning_quota_is_a_success, error_envelope_with_exit_0_is_a_failure, all_engines_fail, subagent_route,
-    low_agy_quota_is_skipped, prompt_arrives_intact_and_api_keys_do_not, cmd_shim_rejects_an_unsafe_prompt,
+    low_agy_quota_is_skipped, low_codex_quota_is_skipped, task_args_apply_to_their_task_only,
+    old_run_files_are_deleted, prompt_arrives_intact_and_api_keys_do_not, cmd_shim_rejects_an_unsafe_prompt,
     long_output_is_truncated, partial_edits_are_stashed, dirty_tree_is_protected,
     review_is_read_only_and_allows_a_dirty_tree, no_fallback_after_a_partial_edit_outside_git,
     corrupt_cooldown_file_is_ignored, missing_binary_is_skipped, bad_config_and_usage_exit_4, dry_run_and_status,

@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -31,6 +32,7 @@ API_KEY_VARS = {
 }
 NO_CWD_LOOKUP = "NoDefaultCurrentDirectoryInExePath"
 MAX_SCAN_FILES = 20000
+KEEP_RUNS_DAYS = 30
 
 
 class UsageError(Exception):
@@ -75,7 +77,8 @@ def config_problems(cfg):
     bad = []
     if cfg.get("version") != 1:
         bad.append("version must be 1")
-    for key in ("cooldown_minutes", "agy_min_remaining_pct", "timeout_seconds", "max_output_chars"):
+    minimums = {key for key in cfg if key.endswith("_min_remaining_pct")}
+    for key in sorted(minimums | {"cooldown_minutes", "agy_min_remaining_pct", "timeout_seconds", "max_output_chars"}):
         value = cfg.get(key)
         if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
             bad.append(f"{key} must be a non-negative number")
@@ -98,6 +101,11 @@ def config_problems(cfg):
         for key in ("quota_command", "login_check"):
             if key in spec and not strings(spec[key]):
                 bad.append(f"engine '{name}' {key} must be a command list")
+        if spec.get("quota_protocol") not in (None, "codex_app_server"):
+            bad.append(f"engine '{name}' has an unknown quota_protocol")
+        task_args = spec.get("task_args", {})
+        if not isinstance(task_args, dict) or any(t not in routes or not strings(a) for t, a in task_args.items()):
+            bad.append(f"engine '{name}' task_args must map existing routes to argument lists")
     for task in TASK_TYPES:
         if task not in routes:
             bad.append(f"missing route '{task}'")
@@ -366,10 +374,55 @@ def probe(cfg, engine, key):
         return None, ""
 
 
+def codex_limits(argv):
+    """Ask `codex app-server` for the usage windows. It only answers while stdin stays open, so run() does not fit."""
+    messages = (
+        {"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "agent-orchestrator", "version": "1"}}},
+        {"method": "initialized"},
+        {"id": 2, "method": "account/rateLimits/read"},
+    )
+    with subprocess.Popen(
+        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+        env=child_env(), start_new_session=os.name != "nt",
+    ) as proc:
+        timer = threading.Timer(20, kill_tree, [proc])
+        timer.start()
+        try:
+            proc.stdin.write("".join(json.dumps(m) + "\n" for m in messages).encode())
+            for line in proc.stdout:
+                reply = json.loads(line)
+                if reply.get("id") == 2:
+                    limits = reply["result"]["rateLimits"]
+                    return [w for w in (limits.get("primary"), limits.get("secondary")) if w]
+            return []
+        finally:
+            timer.cancel()
+            proc.stdin.close()
+            try:
+                proc.wait(3)
+            except subprocess.TimeoutExpired:
+                kill_tree(proc)
+
+
 def quota(cfg, engine):
     """Return (remaining percent or None, explanation). Anything unclear counts as unknown."""
-    if "quota_command" not in cfg["engines"][engine]:
+    spec = cfg["engines"][engine]
+    if "quota_command" not in spec:
         return None, "unknown: no quota command"
+    if spec.get("quota_protocol") == "codex_app_server":
+        try:
+            windows = [
+                (100 - w["usedPercent"], w["windowDurationMins"], stamp(w["resetsAt"]))
+                for w in codex_limits([shutil.which(spec["quota_command"][0]), *spec["quota_command"][1:]])
+            ]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            windows = []
+        if not windows:
+            return None, "unknown: codex did not report its limits"
+        return min(windows)[0], ", ".join(
+            f"{left:g}% left of {f'{mins // 1440}d' if mins % 1440 == 0 else f'{mins // 60}h'} limit (resets {reset})"
+            for left, mins, reset in windows
+        )
     code, out = probe(cfg, engine, "quota_command")
     if code != 0:
         return None, "unknown: quota command " + ("did not finish" if code is None else f"exited {code}")
@@ -391,8 +444,9 @@ def precheck(cfg, engine):
     if probe(cfg, engine, "login_check")[0] not in (0, None):
         return ("auth", "not signed in"), "not checked"
     left, note = quota(cfg, engine)
-    if left is not None and left < cfg["agy_min_remaining_pct"]:
-        return ("low_quota", f"{note}, minimum is {cfg['agy_min_remaining_pct']}%"), note
+    minimum = cfg.get(f"{engine}_min_remaining_pct", 0)
+    if left is not None and left < minimum:
+        return ("low_quota", f"{note}, minimum is {minimum}%"), note
     return None, note
 
 
@@ -438,7 +492,7 @@ def delegate(cfg, task_type, prompt, cwd, allow_dirty):
             raise UsageError(f"{root} has uncommitted changes; commit or stash them, or pass --allow-dirty")
         head, before = root and git(root, "rev-parse", "HEAD"), snapshot(root, cwd)
         spec = cfg["engines"][engine]
-        template = spec["read_only" if read_only else "write"]
+        template = spec["read_only" if read_only else "write"] + spec.get("task_args", {}).get(task_type, [])
         started = time.time()
         with tempfile.TemporaryDirectory(prefix="orch-") as tmp:
             outfile = Path(tmp) / "answer.txt"
@@ -459,6 +513,9 @@ def delegate(cfg, task_type, prompt, cwd, allow_dirty):
         status, reason = classify(cfg, code, failed, answer, error)
         runs = LOG_DIR / "runs"
         runs.mkdir(parents=True, exist_ok=True)
+        for old in runs.glob("*.txt"):
+            if old.stat().st_mtime < time.time() - KEEP_RUNS_DAYS * 86400:
+                old.unlink()
         output_path = runs / f"{datetime.now():%Y%m%d-%H%M%S-%f}-{engine}.txt"
         output_path.write_text(
             f"# exit code: {code}\n# answer\n{answer}\n\n# stdout\n{out}\n\n# stderr\n{err}\n", encoding="utf-8"
@@ -506,8 +563,12 @@ def version(binary):
     return text.splitlines()[0] if code == 0 and text else "unknown"
 
 
+def routed_engines(cfg):
+    return [engine for engine in cfg["engines"] if any(engine in ranks for ranks in cfg["routes"].values())]
+
+
 def dry_run(cfg, task_type):
-    checks = {engine: precheck(cfg, engine) for engine in cfg["engines"]}
+    checks = {engine: precheck(cfg, engine) for engine in routed_engines(cfg)}
     cooling = read_cooldowns()
     engines = {}
     for engine, (skip, note) in checks.items():
@@ -537,9 +598,10 @@ def status_report(cfg):
         recent = (LOG_DIR / "delegate.log.jsonl").read_text(encoding="utf-8").splitlines()[-5:]
     except OSError:
         recent = []
+    installed = {name: bool(shutil.which(cfg["engines"][name]["write"][0])) for name in routed_engines(cfg)}
     return {
         "config": str(ROUTES), "cooldown_file": str(COOLDOWNS), "log_dir": str(LOG_DIR),
-        "installed": {name: bool(shutil.which(spec["write"][0])) for name, spec in cfg["engines"].items()},
+        "installed": installed, "quota": {name: quota(cfg, name)[1] for name, found in installed.items() if found},
         "cooldowns": read_cooldowns(), "recent_attempts": [json.loads(line) for line in recent],
     }
 
@@ -582,7 +644,7 @@ def main(argv=None):
     p.add_argument("--cwd", default=".", help="project directory (default: current)")
     p.add_argument("--allow-dirty", action="store_true", help="run a write task although the git tree has changes")
     p.add_argument("--dry-run", action="store_true", help="show which engine would be used, without model calls")
-    p.add_argument("--status", action="store_true", help="show cooldowns and recent attempts")
+    p.add_argument("--status", action="store_true", help="show remaining quota, cooldowns and recent attempts")
     p.add_argument("--clear-cooldown", metavar="ENGINE|all")
     p.add_argument("--self-test", action="store_true", help="test routing with fake CLIs, uses no quota")
     code = OK

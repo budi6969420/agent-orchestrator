@@ -66,5 +66,5 @@ If `stash_refs` is not empty, tell the user which stash holds the partial edits.
 ## Other commands
 
 - `--dry-run` shows which engine each task type would use, without model calls.
-- `--status` shows active cooldowns and recent attempts.
+- `--status` shows remaining quota, active cooldowns and recent attempts.
 - `--clear-cooldown codex` (or `agy`, or `all`) ends a cooldown early.

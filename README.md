@@ -6,7 +6,7 @@ You keep talking to Claude Code only.
 It sorts each subtask into a type, sends it to [OpenAI Codex CLI](https://github.com/openai/codex), [Google Antigravity CLI](https://antigravity.google/docs/cli/reference) (`agy`) or its own subagent, then checks the result before telling you it is done.
 
 - Works with the subscription logins of the official CLIs. It never reads credential files, and it removes API key variables such as `OPENAI_API_KEY` from the environment of every engine it starts.
-- Detects rate limits, reads the reset time from the error, and skips that engine until then.
+- Checks how much quota Codex and `agy` have left before using them. If a limit is hit anyway, it reads the reset time from the error and skips that engine until then.
 - Uses no permission-bypass flags. Codex runs in its own sandbox, and `agy` may edit files but not run shell commands.
 - Stashes half-finished edits from a failed engine before the next one starts. It refuses to touch a dirty git tree unless you allow it.
 - Plain Python 3.9+, no packages to install. Tested on Linux, macOS and Windows.
@@ -73,7 +73,10 @@ When a CLI renames a flag, fix it there.
 - `{cwd}` and `{outfile}` are filled in for you.
 - `{prompt}` puts the prompt on the command line. Leave it out and the prompt is sent on stdin, which is what the Codex command does.
 - To pin a Codex model, add `"-m", "MODEL"` after `"exec"` in both Codex commands.
+- `task_args` adds arguments for one task type. By default, small edits run Codex with low reasoning effort.
+- `codex_min_remaining_pct` and `agy_min_remaining_pct` set how much quota must be left for an engine to be used.
 - `login_check` and `quota_command` are optional and must not cost quota.
+- To stop using an engine, remove it from the lists under `routes`.
 
 | Variable | Default |
 | --- | --- |
@@ -82,15 +85,17 @@ When a CLI renames a flag, fix it there.
 | `ORCH_LOG_DIR` | `~/.cache/agent-orchestrator/` |
 
 Logs contain the full output of each engine, including code from your project.
-Nothing deletes them automatically.
+Run files older than 30 days are deleted.
 
 ## Good to know
 
 - **Windows:** npm installs Codex as a `.cmd` file. `cmd.exe` cuts arguments at the first line break and runs whatever follows an `&`, so the script refuses to pass such a prompt on the command line. That is why Codex gets its prompt on stdin.
+- **Windows, Python from the Microsoft Store:** it only works for your own Windows account, and the Codex sandbox uses a different one. Codex can still edit files but cannot run Python tests. A machine-wide Python from python.org should avoid this.
 - **Windows, untrusted repositories:** use Python 3.12 or newer. Older versions look for programs in the current directory first, so a repository could ship its own `codex.cmd`.
 - **Read-only reviews:** Codex enforces this with a sandbox. For `agy` it is plan mode, which is an instruction to the agent and not a hard barrier.
 - **Outside git:** there is nothing to stash into, so if an engine fails after changing files the script stops and tells you.
-- **Codex usage:** the CLI has no quota command, so its limit only shows up when it is hit. [OpenUsage](https://github.com/janekbaraniewski/openusage) can show usage for several tools in one terminal view.
+- **Codex plugins:** they are turned off for delegated tasks with `--disable plugins`. On the machine this was measured on, that cut the first request from 84 KB to 57 KB and startup from 9 to 4 seconds. Remove the flag if your tasks need a plugin.
+- **Codex quota:** it comes from `codex app-server`, which OpenAI marks as experimental. If that stops working, the quota counts as unknown and the engine is still used.
 
 ## Terms of service
 
