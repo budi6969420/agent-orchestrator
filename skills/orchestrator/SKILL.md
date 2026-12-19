@@ -28,6 +28,7 @@ Other engines do bounded subtasks, and you check their work.
 2. Write a self-contained prompt to a temporary file outside the repository.
    The engine starts cold and sees none of this conversation.
    Include the goal, the relevant file paths, constraints, acceptance criteria and the exact test command.
+   On Windows, write `python` instead of `python3` in that command, because `python3` is usually missing in the Codex sandbox.
    For a review, say which diff to read, for example `git diff main...HEAD`.
 
 3. Run the command below with the Bash tool's timeout set to 600000 ms.

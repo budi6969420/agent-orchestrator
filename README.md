@@ -90,7 +90,7 @@ Run files older than 30 days are deleted.
 ## Good to know
 
 - **Windows:** npm installs Codex as a `.cmd` file. `cmd.exe` cuts arguments at the first line break and runs whatever follows an `&`, so the script refuses to pass such a prompt on the command line. That is why Codex gets its prompt on stdin.
-- **Windows, Python from the Microsoft Store:** it only works for your own Windows account, and the Codex sandbox uses a different one. Codex can still edit files but cannot run Python tests. A machine-wide Python from python.org should avoid this.
+- **Windows, Python from the Microsoft Store:** it only works for your own Windows account, and the Codex sandbox uses a different one. Codex can still edit files but cannot run Python tests. Installing Python from python.org for all users fixes this, and Codex then finds it as `python`, not `python3`.
 - **Windows, untrusted repositories:** use Python 3.12 or newer. Older versions look for programs in the current directory first, so a repository could ship its own `codex.cmd`.
 - **Read-only reviews:** Codex enforces this with a sandbox. For `agy` it is plan mode, which is an instruction to the agent and not a hard barrier.
 - **Outside git:** there is nothing to stash into, so if an engine fails after changing files the script stops and tells you.
