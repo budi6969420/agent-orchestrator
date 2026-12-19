@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "cooldown_minutes": 60,
+  "agy_min_remaining_pct": 10,
+  "timeout_seconds": 540,
+  "max_output_chars": 6000,
+  "routes": {
+    "architecture_or_multifile": ["claude_subagent", "codex", "agy"],
+    "fast_boilerplate_or_small_edit": ["agy", "codex", "claude_subagent"],
+    "windows_or_test_and_debug": ["codex", "agy", "claude_subagent"],
+    "code_review_second_opinion": ["codex", "agy", "claude_subagent"]
+  },
+  "read_only_task_types": ["code_review_second_opinion"],
+  "rate_limit_patterns": [
+    "rate limit", "rate_limit", "quota", "429", "limit reached", "limit exceeded",
+    "too many requests", "resource_exhausted", "usage limit"
+  ],
+  "auth_error_patterns": [
+    "not logged in", "unauthorized", "401", "login required", "authenticate", "authentication required"
+  ],
+  "engines": {
+    "codex": {
+      "write": [
+        "codex", "exec", "--json", "--skip-git-repo-check", "--sandbox", "workspace-write",
+        "-C", "{cwd}", "--output-last-message", "{outfile}", "-"
+      ],
+      "read_only": [
+        "codex", "exec", "--json", "--skip-git-repo-check", "--sandbox", "read-only",
+        "-C", "{cwd}", "--output-last-message", "{outfile}", "-"
+      ],
+      "login_command": "codex login"
+    },
+    "agy": {
+      "write": ["agy", "-p", "{prompt}", "--output-format", "json", "--mode", "accept-edits", "--no-server"],
+      "read_only": ["agy", "-p", "{prompt}", "--output-format", "json", "--mode", "plan", "--no-server"],
+      "login_command": "agy login",
+      "login_check": ["agy", "login", "--status"],
+      "quota_command": ["agy", "usage"],
+      "quota_row_pattern": "gemini"
+    }
+  }
+}

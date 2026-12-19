@@ -1,0 +1,105 @@
+# agent-orchestrator
+
+Let Claude Code hand coding subtasks to the other agent CLIs you already pay for, and move on to the next one when a quota runs out.
+
+You keep talking to Claude Code only.
+It sorts each subtask into a type, sends it to [OpenAI Codex CLI](https://github.com/openai/codex), [Google Antigravity CLI](https://antigravity.google/docs/cli/reference) (`agy`) or its own subagent, then checks the result before telling you it is done.
+
+- Works with the subscription logins of the official CLIs. It never reads credential files, and it removes API key variables such as `OPENAI_API_KEY` from the environment of every engine it starts.
+- Detects rate limits, reads the reset time from the error, and skips that engine until then.
+- Uses no permission-bypass flags. Codex runs in its own sandbox, and `agy` may edit files but not run shell commands.
+- Stashes half-finished edits from a failed engine before the next one starts. It refuses to touch a dirty git tree unless you allow it.
+- Plain Python 3.9+, no packages to install. Tested on Linux, macOS and Windows.
+
+## Install
+
+You need [Claude Code](https://code.claude.com), Python 3.9 or newer available as `python3`, git, and at least one of:
+
+- Codex CLI, signed in with `codex login`
+- Antigravity CLI 1.5.22 or newer, signed in with `agy login`
+
+```bash
+git clone https://github.com/budi6969420/agent-orchestrator.git
+cd agent-orchestrator
+python3 install.py
+python3 ~/.claude/orchestrator/delegate.py --self-test
+python3 ~/.claude/orchestrator/delegate.py --dry-run
+```
+
+`--self-test` uses fake CLIs and `--dry-run` makes no model calls, so neither costs quota.
+To update, pull and run `install.py` again. It keeps your edited `routes.json`.
+
+Claude Code asks for permission each time it delegates.
+To allow it permanently, add this to `permissions.allow` in `~/.claude/settings.json`:
+
+```json
+"Bash(python3 ~/.claude/orchestrator/delegate.py:*)"
+```
+
+The installer does not change that file for you.
+
+## Use
+
+Ask Claude Code for something as usual.
+The skill triggers on implementation, refactoring, test, debugging and review requests.
+You can also ask directly: "get a second opinion from codex on this diff".
+
+| Task type | Order |
+| --- | --- |
+| `architecture_or_multifile` | Claude subagent, codex, agy |
+| `fast_boilerplate_or_small_edit` | agy, codex, Claude subagent |
+| `windows_or_test_and_debug` | codex, agy, Claude subagent |
+| `code_review_second_opinion` (read-only) | codex, agy, Claude subagent |
+
+A Claude subagent is always available, so engines listed after it are never reached.
+Move it down the list if you want them to be.
+
+You can run the script yourself too:
+
+```bash
+python3 ~/.claude/orchestrator/delegate.py --task-type code_review_second_opinion --prompt "Review git diff main...HEAD" --cwd .
+python3 ~/.claude/orchestrator/delegate.py --status
+python3 ~/.claude/orchestrator/delegate.py --clear-cooldown codex
+```
+
+It prints one JSON object.
+Exit codes: `0` success, `2` use a Claude subagent, `3` every engine failed, `4` config or usage error.
+
+## Configure
+
+Everything lives in `~/.claude/orchestrator/routes.json`: the order per task type, timeouts, error patterns, and the exact command for each engine.
+When a CLI renames a flag, fix it there.
+
+- `{cwd}` and `{outfile}` are filled in for you.
+- `{prompt}` puts the prompt on the command line. Leave it out and the prompt is sent on stdin, which is what the Codex command does.
+- To pin a Codex model, add `"-m", "MODEL"` after `"exec"` in both Codex commands.
+- `login_check` and `quota_command` are optional and must not cost quota.
+
+| Variable | Default |
+| --- | --- |
+| `ORCH_ROUTES` | `routes.json` next to the script |
+| `ORCH_COOLDOWNS` | `~/.cache/agent-cooldowns.json` |
+| `ORCH_LOG_DIR` | `~/.cache/agent-orchestrator/` |
+
+Logs contain the full output of each engine, including code from your project.
+Nothing deletes them automatically.
+
+## Good to know
+
+- **Windows:** npm installs Codex as a `.cmd` file. `cmd.exe` cuts arguments at the first line break and runs whatever follows an `&`, so the script refuses to pass such a prompt on the command line. That is why Codex gets its prompt on stdin.
+- **Windows, untrusted repositories:** use Python 3.12 or newer. Older versions look for programs in the current directory first, so a repository could ship its own `codex.cmd`.
+- **Read-only reviews:** Codex enforces this with a sandbox. For `agy` it is plan mode, which is an instruction to the agent and not a hard barrier.
+- **Outside git:** there is nothing to stash into, so if an engine fails after changing files the script stops and tells you.
+- **Codex usage:** the CLI has no quota command, so its limit only shows up when it is hit. [OpenUsage](https://github.com/janekbaraniewski/openusage) can show usage for several tools in one terminal view.
+
+## Terms of service
+
+This runs the official, unmodified CLIs on your machine with your own login.
+Google's [Antigravity FAQ](https://antigravity.google/docs/faq) allows calling `agy -p` from another harness, and does not allow sharing accounts or using it as a raw model proxy.
+Check the current terms of each provider yourself before relying on this.
+
+This project is not affiliated with Anthropic, OpenAI or Google.
+
+## License
+
+[MIT](LICENSE)
