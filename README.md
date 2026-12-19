@@ -10,7 +10,7 @@ It sorts each subtask into a type, adds lean-code rules to the prompt, sends it 
 - Uses no permission-bypass flags. Codex runs in its own sandbox, and `agy` may edit files but not run shell commands.
 - Stashes half-finished edits from a failed engine before the next one starts. It refuses to touch a dirty git tree unless you allow it, and lets only one engine write to a git working tree at a time.
 - Has a fresh subagent review every change before Claude Code commits it.
-- Plain Python 3.9+, no packages to install. Tested on Linux, macOS and Windows.
+- Plain Python 3.9+, no packages to install. The self-test, which uses fake CLIs, runs on Linux, macOS and Windows.
 
 ## Install
 
@@ -110,6 +110,7 @@ Run files older than 30 days are deleted.
 
 ## Good to know
 
+- **What has been tried for real:** Codex, on Windows. The `agy` commands follow Google's documentation and the CLI's own help, but have not been run with a signed-in account yet. Please open an issue if something does not work.
 - **Windows:** npm installs Codex as a `.cmd` file. `cmd.exe` cuts arguments at the first line break and runs whatever follows an `&`, so the script refuses to pass such a prompt on the command line. That is why Codex gets its prompt on stdin.
 - **Windows, Python from the Microsoft Store:** it only works for your own Windows account, and the Codex sandbox uses a different one. Codex can still edit files but cannot run Python tests. Installing Python from python.org for all users fixes this, and Codex then finds it as `python`, not `python3`.
 - **Windows, untrusted repositories:** use Python 3.12 or newer. Older versions look for programs in the current directory first, so a repository could ship its own `codex.cmd`.
