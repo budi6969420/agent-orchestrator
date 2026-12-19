@@ -47,6 +47,7 @@ if mode == "partial":
     pathlib.Path("partial.txt").write_text("half")
     error, code = "boom, request id 1429401", 1
 if mode == "sleep":
+    pathlib.Path("started.txt").write_text("")
     time.sleep(14)
     pathlib.Path("survived.txt").write_text("the timeout did not kill me")
 if name == "codex":
@@ -84,6 +85,7 @@ class Sandbox:
             **os.environ, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
             "ORCH_ROUTES": str(self.tmp / "routes.json"), "ORCH_COOLDOWNS": str(self.cooldowns),
             "ORCH_LOG_DIR": str(self.logs), "OPENAI_API_KEY": "x",
+            **dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(self.tmp)),
             "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
             "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
         }
@@ -98,7 +100,15 @@ class Sandbox:
         self.git("add", "-A")
         self.git("commit", "-qm", "init")
 
-    def run(self, *args, codex="ok", agy="ok", ranks=CODEX_FIRST, task=WRITE, prompt="hi", timeout=30, edit=None, usage="", codex_used=""):
+    def run(self, *args, prompt="hi", **options):
+        p = self.start(*args, **options)
+        out, err = p.communicate(prompt.encode())
+        try:
+            return p.returncode, json.loads(out)
+        except ValueError:
+            raise AssertionError(f"no JSON on stdout: {out!r} {err.decode(errors='replace')[-800:]}")
+
+    def start(self, *args, codex="ok", agy="ok", ranks=CODEX_FIRST, task=WRITE, timeout=30, edit=None, usage="", codex_used=""):
         cfg = json.loads((HERE / "routes.json").read_text(encoding="utf-8-sig"))
         cfg.update(timeout_seconds=timeout, max_output_chars=6000, cooldown_minutes=60, agy_min_remaining_pct=10, codex_min_remaining_pct=5)
         cfg["routes"][task] = ranks
@@ -106,17 +116,21 @@ class Sandbox:
             edit(cfg)
         Path(self.env["ORCH_ROUTES"]).write_text(json.dumps(cfg), encoding="utf-8")
         args = args or ("--task-type", task, "--cwd", str(self.cwd))
-        r = subprocess.run(
-            [sys.executable, str(HERE / "delegate.py"), *args], input=prompt.encode(), capture_output=True,
+        return subprocess.Popen(
+            [sys.executable, str(HERE / "delegate.py"), *args],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env={**self.env, "STUB_CODEX": codex, "STUB_AGY": agy, "STUB_USAGE": usage, "STUB_CODEX_USED": codex_used},
         )
-        try:
-            return r.returncode, json.loads(r.stdout)
-        except ValueError:
-            raise AssertionError(f"no JSON on stdout: {r.stdout!r} {r.stderr.decode(errors='replace')[-800:]}")
 
     def cooldown_left(self):
         return json.loads(self.cooldowns.read_text())["codex"]["until"] - time.time()
+
+
+def wait_for(found):
+    end = time.time() + 40
+    while not found():
+        assert time.time() < end, "timed out"
+        time.sleep(0.2)
 
 
 def statuses(result):
@@ -289,6 +303,50 @@ def review_is_read_only_and_allows_a_dirty_tree(s):
     assert code == 0 and "read-only" in json.loads(r["output"])["args"], r
 
 
+def failed_review_leaves_the_users_edits_alone(s):
+    s.repo()
+    code, r = s.run(codex="partial", task=REVIEW)
+    assert code == 3 and (s.cwd / "partial.txt").exists() and s.git("stash", "list") == "", r
+
+
+def second_write_run_is_refused_until_the_first_is_settled(s):
+    with s.start(codex="sleep") as first:
+        first.stdin.write(b"hi")
+        first.stdin.close()
+        wait_for(lambda: list((s.logs / "running").glob("*")))
+        code, r = s.run()
+        assert code == 4 and "another write run" in r["error"], r
+        assert s.run(task=REVIEW)[0] == 0
+        wait_for(lambda: (s.cwd / "started.txt").exists())
+        first.kill()
+    assert s.run()[0] == 4, "a killed run must keep the tree reserved"
+    wait_for(lambda: (s.cwd / "survived.txt").exists())
+    next((s.logs / "running").glob("*")).unlink()
+    assert s.run()[0] == 0 and s.run(prompt=" ")[0] == 4 and s.run()[0] == 0
+
+
+def stopped_run_kills_its_engine_and_keeps_the_marker(s):
+    if os.name == "nt":
+        return  # Windows has no SIGTERM: terminate() is the hard kill tested above
+    with s.start(codex="sleep") as p:
+        p.stdin.write(b"hi")
+        p.stdin.close()
+        wait_for(lambda: (s.cwd / "started.txt").exists())
+        p.terminate()
+    assert s.run()[0] == 4, "a stopped run must keep the tree reserved"
+    time.sleep(15)
+    assert not (s.cwd / "survived.txt").exists(), "the engine outlived the stopped run"
+
+
+def result_survives_a_deleted_marker(s):
+    with s.start(codex="sleep") as p:
+        p.stdin.write(b"hi")
+        p.stdin.close()
+        wait_for(lambda: (s.cwd / "started.txt").exists())
+        next((s.logs / "running").glob("*")).unlink()
+        assert json.loads(p.stdout.read())["engine_used"] == "codex"
+
+
 def no_fallback_after_a_partial_edit_outside_git(s):
     code, r = s.run(codex="partial")
     assert code == 3 and statuses(r) == ["other_error"] and "partial.txt" in r["reason"] and r["warnings"], r
@@ -314,6 +372,8 @@ def bad_config_and_usage_exit_4(s):
     code, r = s.run(edit=lambda c: c["routes"].pop(REVIEW))
     assert code == 4 and "missing route" in r["error"], r
     assert [s.run("--nonsense")[0], s.run("--task-type", "x")[0], s.run(prompt=" ")[0]] == [4, 4, 4]
+    s.logs.write_text("a file where the log directory should be")
+    assert s.run(codex="write")[0] == 4 and not (s.cwd / "new.txt").exists(), "must fail before the engine runs"
 
 
 def dry_run_and_status(s):
@@ -337,7 +397,9 @@ CASES = [
     low_agy_quota_is_skipped, low_codex_quota_is_skipped, task_args_apply_to_their_task_only,
     old_run_files_are_deleted, prompt_arrives_intact_and_api_keys_do_not, cmd_shim_rejects_an_unsafe_prompt,
     long_output_is_truncated, partial_edits_are_stashed, dirty_tree_is_protected,
-    review_is_read_only_and_allows_a_dirty_tree, no_fallback_after_a_partial_edit_outside_git,
+    review_is_read_only_and_allows_a_dirty_tree, failed_review_leaves_the_users_edits_alone,
+    second_write_run_is_refused_until_the_first_is_settled, stopped_run_kills_its_engine_and_keeps_the_marker,
+    result_survives_a_deleted_marker, no_fallback_after_a_partial_edit_outside_git,
     corrupt_cooldown_file_is_ignored, missing_binary_is_skipped, bad_config_and_usage_exit_4, dry_run_and_status,
 ]
 

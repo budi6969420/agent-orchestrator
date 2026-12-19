@@ -4,6 +4,7 @@
 Exit codes: 0 success, 2 use a Claude subagent, 3 every engine failed, 4 config or usage error.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -359,6 +360,21 @@ def describe_changes(root, before, after):
     return "\n".join(sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))[:200])
 
 
+def claim(tree):
+    """Reserve a tree for one write run. A killed run leaves the marker, so its edits are not taken for the user's."""
+    marker = LOG_DIR / "running" / hashlib.sha256(str(tree).encode()).hexdigest()[:16]
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with open(marker, "x", encoding="utf-8") as f:
+            f.write(f"{tree} since {stamp()}")
+    except FileExistsError:
+        raise UsageError(
+            f"another write run on {tree} is active or was interrupted; "
+            f"once no engine is running, inspect the tree and delete {marker}"
+        )
+    return marker
+
+
 # ---------------------------------------------------------------- engine checks
 
 
@@ -537,7 +553,7 @@ def delegate(cfg, task_type, prompt, cwd, allow_dirty):
             }
         if root and git(root, "rev-parse", "HEAD") != head:
             return failure(f"{engine} failed after moving HEAD from {head}; inspect {root} before continuing")
-        if clean:
+        if clean and not read_only:
             if git(root, "status", "--porcelain") == "":
                 continue
             message = f"orchestrator: partial {engine} {stamp()}"
@@ -546,7 +562,7 @@ def delegate(cfg, task_type, prompt, cwd, allow_dirty):
                 return failure(f"{engine} left partial edits in {root} that could not be stashed")
             stashes.append({"commit": git(root, "rev-parse", "stash@{0}"), "message": message})
         elif changes:
-            # Stashing here would sweep up the user's own uncommitted work, or is impossible outside git.
+            # These may be the user's own edits, so leave them alone. Outside git there is no stash at all.
             return failure(f"{engine} failed and may have left partial edits in {cwd}, so no other engine ran: {changes}")
     return failure("all engines failed or were skipped")
 
@@ -668,8 +684,17 @@ def main(argv=None):
             cwd = Path(args.cwd).expanduser().resolve()
             if not cwd.is_dir():
                 raise UsageError(f"--cwd is not a directory: {cwd}")
-            code, result = delegate(cfg, args.task_type, read_prompt(args), cwd, args.allow_dirty)
-    except UsageError as e:
+            prompt, marker = read_prompt(args), None
+            if args.task_type not in cfg["read_only_task_types"]:
+                marker = claim(git(cwd, "rev-parse", "--show-toplevel") or cwd)
+            try:
+                code, result = delegate(cfg, args.task_type, prompt, cwd, args.allow_dirty)
+            except UsageError as e:
+                code, result = USAGE, {"error": str(e)}
+            # Not in a finally block: after a kill or a crash the marker has to stay.
+            if marker:
+                marker.unlink(missing_ok=True)
+    except (UsageError, OSError) as e:
         code, result = USAGE, {"error": str(e)}
     print(json.dumps(result, indent=2, ensure_ascii=False))
     return code
