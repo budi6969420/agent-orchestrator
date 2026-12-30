@@ -3,6 +3,7 @@
   "cooldown_minutes": 60,
   "agy_min_remaining_pct": 10,
   "codex_min_remaining_pct": 5,
+  "min_remaining_pct_by_task": { "architecture_or_multifile": 25 },
   "save_below_pct": 25,
   "timeout_seconds": 1500,
   "max_output_chars": 6000,
@@ -45,6 +46,7 @@
       }
     },
     "agy": {
+      "prompt_note": "Ignore your plugin skills, use only what the project and this prompt give you, including files it names, and do not download tools.",
       "write": [
         "agy", "-p", "{prompt}", "--output-format", "stream-json", "--no-server", "--sandbox", "--mode", "auto"
       ],

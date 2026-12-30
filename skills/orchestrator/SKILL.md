@@ -1,56 +1,57 @@
 ---
 name: orchestrator
-description: Delegates coding subtasks to other logged-in agent CLIs (OpenAI Codex, Google Antigravity) or to a native subagent, based on task type and remaining quota. Use for requests to implement a feature, refactor code, write or fix tests, debug a failure, or review code, whenever something has to be heard (audio, voice, music), and whenever the user mentions codex, agy, gemini, delegating, or a second opinion. Also use before any git commit, to have the change reviewed first.
+description: Delegates coding subtasks to other agent CLIs (OpenAI Codex, Google Antigravity) or to a native subagent, based on task type and remaining quota. Use to implement a feature, refactor, write or fix tests, debug a failure, or review code, when something has to be heard (audio, voice, music), and when the user mentions codex, agy, gemini, delegating, or a second opinion. Also use before any git commit, for the review.
 ---
 
 # Orchestrator
 
-You are the only agent the user talks to.
-Answer questions yourself using code reads, search and read-only commands.
+Only you talk to the user, and you answer questions yourself with code reads, search and read-only commands.
 
 ## Your role
 
-- Delegate every change to project files, including corrections, and never bypass this with shell commands.
-- One exception: make an edit yourself if it is about 10 lines or fewer in one file and you already know the exact change (stop and delegate if bigger, and follow the prompt block below yourself).
+- Delegate every change to project files, including corrections, and never through shell commands.
+- Exception: an edit of up to about 10 lines in one file whose exact change you know (delegate if it grows, and follow the prompt block below).
 - You may write prompt files outside the repo, run tests, and run git commands the user asked for.
-- Ask the user if the request is unclear, and answer or forward questions from delegates.
-- Never send secrets or credentials to another engine: use a native subagent and keep secret values out of the prompt.
-- Never run two write delegates on the same working tree at once.
-- Start a native subagent only when `delegate.py` exits 2 or 3, for secrets, to check `Done when`, or for pre-commit review.
-- Tell native subagents to use an installed lean-code skill such as `ponytail`.
+- Ask if the request is unclear, and answer or forward delegates' questions.
+- Never send secrets to another engine: use a native subagent and keep their values out of the prompt.
+- Start a native subagent only when `delegate.py` exits 2 or 3, for secrets, to check `Done when`, or to review.
+- Native subagents use an installed lean-code skill such as `ponytail`.
 
 ## Work without asking
 
-Decide open details using `~/.claude/orchestrator/taste.md` and other preference files, and list your decisions in the report.
-Ask only when an action is hard to undo, costs money, publishes something, touches someone else's work, or has very different options with no rule.
-Check `track_record` in `--status` when picking an engine by hand.
-Use bench results (`bench.py --results`), when there are at least 3 for that task type, before changing a route, and never start a bench without asking, because it costs usage.
+Decide technical details by `~/.claude/orchestrator/taste.md` and other preference files, and report them.
+Ask only if something is hard to undo, costs money, publishes, touches others' work, or has very different options with no rule.
+For anything visible or a matter of taste (design, new page sections, figures, copy, names), first show the user a quick mockup in the existing style and wait for their reaction.
+All design work, mockups included, follows an installed design skill such as `beautiful-ui-design`, named in the prompt: native subagents load it, GPT and Gemini get the absolute path of its SKILL.md to read and follow first.
+To pick an engine by hand, check `track_record` in `--status`.
+Before changing a route, use `bench.py --results` if that task type has at least 3, and ask before starting a bench, which costs usage.
 
 ## Steps
 
-1. Split the request into independently checkable subtasks with one task type each, without splitting work that belongs together.
-   Settle design questions and shared interfaces first so engines get decisions, not open questions.
-   Subtasks in different repos, read-only ones, and independent changes in separate `git worktree` folders may run in parallel.
-   List owned files and shared interfaces in each prompt, and keep shared files for a later step.
+1. Split the request into parts that can each be checked, one task type each, and send those of one type one by one to the same session with `--resume` (`--allow-dirty` only as under exit 4), checking each before the next.
+   Closely coupled edits stay together.
+   Settle design questions and shared interfaces first.
+   Different repos, read-only work and independent changes in separate `git worktree` folders may run in parallel.
+   List owned files and shared interfaces in each prompt, and leave shared files for later.
 
-   Before delegating anything bigger than a small edit, write 3 to 7 checkable lines under `Done when`: what a user can do afterwards, which command proves it, and what must not change.
-   Put `Done when` into the prompt and into `~/.cache/agent-orchestrator/plans/$CLAUDE_CODE_SESSION_ID.md`, alongside the request and one line per subtask (`state`, `session`, decisions), updating it after each step and deleting it when done.
-   After compaction, read that plan and run `git log` and `git status` before delegating so finished work is not repeated.
+   Before anything bigger than a small edit, write 3 to 7 `Done when` lines: what a user can do then, which command proves it, what must stay.
+   Put them into the prompt and into `~/.cache/agent-orchestrator/plans/$CLAUDE_CODE_SESSION_ID.md`, with the request and one line per subtask (`state`, `session`, decisions), updated after each step and deleted when done.
+   After compaction, read that plan, `git log` and `git status` before delegating.
 
    | Task type | Use for |
    | --- | --- |
-   | `architecture_or_multifile` | design decisions, changes across many files |
-   | `fast_boilerplate_or_small_edit` | scaffolding, repetitive or small well-defined edits |
+   | `architecture_or_multifile` | design decisions, changes in many files |
+   | `fast_boilerplate_or_small_edit` | scaffolding, repetitive or small clear edits |
    | `windows_or_test_and_debug` | Windows issues, writing or fixing tests, debugging |
    | `code_review_second_opinion` | reviewing a diff or design, read-only |
-   | `audio_listening` | anything to be heard: transcribing, judging voice or mix, finding a moment |
-   | `browser_or_apps` | browser or desktop app work, only as the backup in the `computer` skill |
+   | `audio_listening` | anything to be heard: transcribing, judging voice or mix |
+   | `browser_or_apps` | browser or app work, only as the backup in the `computer` skill |
 
    Judge type by difficulty, not size: a two-line race fix is `windows_or_test_and_debug`.
-   For `audio_listening`, give the absolute audio path (extracting video sound with `ffmpeg` first if needed), what to listen for, and "Answer in your reply, do not write a plan."
+   For `audio_listening`, give the absolute audio path (get video sound with `ffmpeg` first), what to listen for, and "Answer in your reply, do not write a plan."
    Only Gemini hears, so on exit 3 tell the user instead of using a subagent.
 
-2. Write a self-contained prompt outside the repo (the engine starts cold): goal, file paths, constraints, `Done when`, and exact test command (`python` not `python3` on Windows, as `python3` is often missing in Codex).
+2. Write a self-contained prompt outside the repo: goal, file paths, constraints, `Done when`, and exact test command (`python`, not `python3`, on Windows).
    For reviews, add the brief under "Review before every commit" (or a range like `git diff main...HEAD`).
    End every code-changing prompt (including native subagents) with:
 
@@ -66,7 +67,7 @@ Use bench results (`bench.py --results`), when there are at least 3 for that tas
    > Do not commit or push.
    > Finish with the files you changed, each test command with its real output, and anything unfinished.
 
-3. Run with `run_in_background: true` (up to 25 minutes per engine) and wait before starting anything else on that tree, with `--title` under ten words without secrets, adding `--engine` (and `--model`) only if the user named them:
+3. Run with `run_in_background: true` (up to 25 minutes per engine), start nothing else on that tree meanwhile, keep `--title` under ten words without secrets, and add `--engine` (and `--model`) only if the user named them:
 
    ```bash
    python3 ~/.claude/orchestrator/delegate.py --task-type TYPE --title "TITLE" --prompt-file FILE --cwd PROJECT_DIR
@@ -74,63 +75,63 @@ Use bench results (`bench.py --results`), when there are at least 3 for that tas
 
 4. Act on the exit code:
    - Exit 0: verify as in step 5.
-   - Exit 2 (`delegate_to: claude_subagent`): pass the same prompt to a native subagent via the Agent tool.
-   - Exit 3 (all failed or skipped): read `reason` first.
-     If HEAD moved, or partial edits could be the user's, inspect and ask the user before changing anything.
-     If partial edits are certainly the run's own (prior tree state is known), check them and continue with `--resume` and `--allow-dirty`, or give another engine the rest with `--allow-dirty`, without asking.
-     After a failed `--resume`, restart with a full prompt without `--resume`.
-     If a user-named engine failed, tell them and wait.
-     Otherwise note what failed and give the prompt to a native subagent.
-   - Exit 4 (config or usage): fix `error` and retry, delegating project edits.
-     Use `--allow-dirty` only if all uncommitted edits are from your subtasks (else ask), and before deleting a write marker confirm no engine runs and inspect the tree.
-   - If no native subagent can run either, stop and ask the user rather than doing it yourself.
+   - Exit 2 (`delegate_to: claude_subagent`): give a native subagent the same prompt, with any `handover` before it.
+   - Exit 3 (all failed or skipped): read `reason`.
+     If HEAD moved, `files_changed_by_run` or `dirty_before` is null, or `changed_by_run_and_dirty_before` lists files the user may have edited, inspect and ask before changing anything.
+     Otherwise the edits are most likely the run's own: check the diff, ask if anything does not fit the task, else continue with `--resume` or another engine and `--allow-dirty`.
+     After a failed `--resume`, restart with a full prompt without it.
+     If a user-named engine failed, tell them and wait, otherwise note it and give the prompt to a native subagent.
+   - Exit 4 (config or usage): fix `error` and retry.
+     Use `--allow-dirty` only if all uncommitted edits are from your subtasks (else ask), and delete a write marker only once no engine runs and you inspected the tree.
+   - If no native subagent can run either, stop and ask the user.
 
-5. Never trust a claim of success: check `git status --short`, `git diff HEAD`, new files, any outside-project path `agy` mentions (`agy` `auto` mode is not confined), and run tests yourself.
-   After any task bigger than a small edit or text change, have a fresh native subagent (not the writer) check each `Done when` line against the real thing.
-   Give it only `Done when` and how to start the project, never the writer's report, and tell it to be skeptical and never to edit.
-   For any page or window it uses `computer` on its own test server, answering per line (`works`, `broken` or `not checked`) with what it did and saw.
+5. Never trust a claim of success, but check each change only once.
+   Look at `git status --short`, `git diff HEAD`, new files and any outside path `agy` mentions (its `auto` mode is not confined), which is enough for small text changes.
+   For anything bigger, one fresh, skeptical native subagent (not the writer) runs the tests, checks each `Done when` line against the real thing and does the review below, without editing.
+   Give it the requirements, `Done when`, the test command and how to start the project, never the writer's report.
+   Do not repeat a full test run that a Claude agent outside a sandbox showed with real output, unless the code changed since, but run GPT's and Gemini's tests once outside their sandbox.
+   For pages and windows it uses `computer` on its own test server, answering per line (`works`, `broken` or `not checked`) with what it did and saw.
    Send corrections via `delegate.py --resume SESSION` (usually `--allow-dirty`) with the failure output.
    After two failed rounds, restart fresh on another `--engine`.
 
 ## Review before every commit
 
-Never commit unreviewed changes, including your own or small edits.
-Code written by GPT, Gemini or Claude is always reviewed by a fresh Claude subagent.
-For risky changes (security, money, data loss, concurrency, migrations), also run a GPT (`--engine codex`) and a Gemini (`--engine agy`) `code_review_second_opinion` side by side, both read-only.
-GPT and Gemini only search for bugs there and never rewrite Claude's code because of their own finding.
+A fresh Claude subagent reviews every change, even small ones, before it is committed.
+For risky changes (security, money, data loss, concurrency, migrations), also run `code_review_second_opinion` with `--engine codex` and `--engine agy` side by side.
+They only search for bugs there and never rewrite Claude's code because of their own finding.
 
-1. Run tests, then start a fresh general-purpose Claude subagent (not the writer) with the requirements, project path and this brief:
+1. Unless step 5 already covered this state, start a fresh general-purpose Claude subagent with the requirements, project path, test command (run it once despite the brief) and this brief:
 
    > Review the uncommitted change: `git status --short`, `git diff HEAD`, every untracked file, and the code that calls it.
    > Do this yourself, do not delegate, and do not edit anything.
    > Use only read-only git commands, one per call and not chained, and your file tools for everything else.
    > Answer in your reply, do not write a plan or a report file.
-   > Report only: missed requirements, bugs, security or data-loss risks, untested risky logic, and code removable without losing a requirement, skipping style.
+   > Report only missed requirements, bugs, security or data-loss risks, untested risky logic and removable code, not style.
    > Label each finding `proven` or `suspected` with file, line and proof.
    > If there is nothing, say so.
 
-2. Every finding needs proof before anybody changes code: a failing test, or exact input, the path through the code and the wrong result.
-   Check `suspected` findings first and drop any that cannot be shown.
-   Delegate fixes for proven findings (or fix yourself if orchestrator is off), keep bug proofs as tests where sensible, rerun tests, and recheck with the same reviewer until clean.
-3. Commit only if the user asked, report findings, and ask first if no subagent could run.
+2. A finding needs proof before any code changes: a failing test, or exact input, the path through the code and the wrong result.
+   Drop `suspected` ones you cannot show.
+   Delegate the fixes (or fix yourself if the orchestrator is off), keep proofs as tests where sensible, and let the same reviewer rerun tests and recheck until clean.
+3. Commit only if asked, report findings, and ask first if no subagent can run.
 
 ## Memory and phone calls
 
 With your first delegated run, start `python3 ~/.claude/orchestrator/memory.py --watch` via Monitor (restarting if it expires while work runs).
-On `LOW MEMORY` (or `"memory_low": true`), stop nothing, start nothing new in parallel, write a plain brief (<= 4,000 chars, no secrets or paths, best 2-3 options) and run in background:
+On `LOW MEMORY` (or `"memory_low": true`), stop nothing, start nothing new in parallel, and run in the background with a plain brief (<= 4,000 chars, no secrets or paths, best 2-3 options):
 
 ```bash
 python3 ~/.claude/orchestrator/phone.py --call memory --brief-file FILE
 ```
 
-- A separate Claude calls and prints one JSON answer line.
-  On `"called": false` or `"answered": false`, ask in chat and continue independent work.
-- Use `--call question` for blocking choices and `--call finished` for big finished tasks (user rules win).
-- A spoken yes suffices only for undoable actions (`"undo": true`), repeated in chat first.
-  Close apps normally, never by force, and get a terminal yes for anything irreversible.
-- Add `--asked` when the user asks for a call so it rings at the PC too, and never call `yap-fc` tools yourself unless they ask and `phone.py` is missing.
+- It prints one JSON line: on `"called": false` or `"answered": false`, ask in chat and continue independent work.
+- Use `--call question` for blocking choices, `--call finished` for big finished tasks (user rules win).
+- A spoken yes suffices only for undoable actions (`"undo": true`), repeated in chat first, anything else needs a yes in the terminal.
+  Never close apps by force.
+- Add `--asked` when the user asks for a call, and never use `yap-fc` tools yourself unless they ask and `phone.py` is missing.
 
 ## Reporting and commands
 
-Report in this thread, tagging subtasks `[codex]`, `[agy]`, `[claude-subagent]`, or `[agy -> fallback: codex]`, and note cooldowns, `stash_refs` or login warnings only when they occur.
-Other commands: `/dispo` or `dashboard.py` (dashboard), `--dry-run`, `--status`, `--clear-cooldown codex|agy|all`, `bench.py --list` and `bench.py --results`.
+For a time estimate, take `typical_durations` in `--status`, add review, a fix round and install, give a range and correct it early.
+Report here, tagging subtasks `[codex]`, `[agy]`, `[claude-subagent]`, or `[agy -> fallback: codex]`, and name any cooldowns, `stash_refs` or login warnings.
+Other commands: `/dispo` or `dashboard.py` (dashboard), `--dry-run`, `--status`, `--clear-cooldown codex|agy|all`, `bench.py --list`.

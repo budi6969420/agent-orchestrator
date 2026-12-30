@@ -252,15 +252,31 @@ h2 { font-weight: 650; font-size: 1.1875rem; letter-spacing: -.012em; }
 .tv.wide .time { font-size: 1.05rem; line-height: 1.4; }
 .tv.wide .agent .steps { margin-top: .1rem; font-size: .95rem; }
 .tv.wide .agent .model, .tv.wide .usual, .tv.wide .earlier, .tv.wide .extra { display: none; }
-.tv.wide #more { margin-bottom: 20vh; }  /* what follows starts below the screen */
+/* Below the agents one row holds the waiting chats and the button for more agents, then comes the last hour. */
+.tv.wide .work { display: flex; flex-wrap: wrap; align-items: center; gap: 0 .75rem; }
+.tv.wide #agents, .tv.wide .hour { flex: 0 0 100%; min-width: 0; }
+.tv.wide .hour { order: 2; margin: .6rem 0 0; }
+.tv.wide #waiting[hidden] ~ .hour { margin-top: 1.1rem; }
+.tv.wide #more { order: 1; min-width: 0; margin: .6rem 0 0; }
+.tv.wide #waiting { flex: 1 1 0; min-width: 0; display: grid; grid-template-columns: 7.25rem minmax(0, 1fr); align-items: center; margin: .6rem 0 0; }
+.tv.wide #waiting h2 { max-width: 5rem; font-size: 1.05rem; line-height: 1.2; }
+.tv.wide .waiting { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, max-content); gap: 1.5rem; margin: 0; }
+.tv.wide .waiting button { display: grid; grid-template-columns: auto minmax(0, 1fr); align-content: center; gap: 0 .6rem; padding: 0; line-height: 1.3; text-align: left; }
+.tv.wide .waiting .title { font-size: 1rem; }
+.tv.wide .waiting .soft { grid-column: 2; }
 .tv.wide .usage { margin-top: .9rem; }
-.tv.wide #usage { gap: .9rem; margin-top: .6rem; }
+.tv.wide #usage { gap: .7rem; margin-top: .5rem; }
 .tv.wide .pair { margin-top: .4rem; }
 .tv.wide .left { font-size: 1.6rem; }
 .tv.wide .left small { font-size: 1rem; }
 .tv.wide .meter { margin: .3rem 0 .25rem; }
 .tv.wide .pair .label, .tv.wide .pair .soft { font-size: .875rem; line-height: 1.25; }
 .tv.wide .pair .soft { white-space: nowrap; }
+/* A third limit, as Claude has for single models, takes one line. */
+.tv.wide .pair > :nth-child(n+3) { grid-column: 1 / -1; display: flex; align-items: baseline; gap: .6rem; margin-top: -.6rem; }
+.tv.wide .pair > :nth-child(n+3) .label { order: -1; }
+.tv.wide .pair > :nth-child(n+3) .left, .tv.wide .pair > :nth-child(n+3) .left small { font-size: .95rem; letter-spacing: 0; }
+.tv.wide .pair > :nth-child(n+3) .meter { display: none; }
 .tv.wide .top .actions, .tv.wide .viewer { margin: 0; }
 .tv.wide .viewer { font-size: .875rem; line-height: 1.2; text-align: right; }
 .tv.wide #clock { display: block; font-size: 1.6rem; line-height: 1.1; font-weight: 600; letter-spacing: -.01em; font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -588,16 +604,40 @@ function highlightRuns() {
   }
 }
 
-function placeRuns() {
-  const end = now(), start = end - HOUR;
-  for (const engine of Object.keys(LANES)) {
-    const rows = [], lane = $("lane-" + engine);
-    const mine = runs.filter(r => r.engine === engine && (r.end || end) > start).sort((a, b) => a.start - b.start);
-    for (const r of mine) {
-      r.row = rows.findIndex(free => free <= r.start);
-      if (r.row < 0) r.row = rows.length;
-      rows[r.row] = (r.end || end) + 8;
+// Puts runs that overlap into rows of their own. With fewer rows than needed, what still runs and then the longest ones stay.
+function inRows(mine, most) {
+  const rows = [], until = r => (r.end || now()) + 8;
+  if (most) mine = [...mine].sort((a, b) => !b.end - !a.end || until(b) - b.start - until(a) + a.start);
+  for (const r of mine) {
+    r.row = rows.findIndex(row => row.every(o => until(o) <= r.start || until(r) <= o.start));
+    if (r.row < 0) {
+      if (rows.length === most) continue;
+      r.row = rows.push([]) - 1;
     }
+    rows[r.row].push(r);
+  }
+  return rows;
+}
+
+function placeRuns() {
+  const end = now(), start = end - HOUR, lanes = {};
+  for (const engine of Object.keys(LANES)) {
+    lanes[engine] = inRows(runs.filter(r => r.engine === engine && (r.end || end) > start).sort((a, b) => a.start - b.start));
+  }
+  if (oneScreenOnly()) {
+    // A lane is 2.5rem high with one row and 1.25rem higher with each further one. The fullest lane gives rows away first.
+    const all = Object.values(lanes), room = (innerHeight * .96 - $("hour").getBoundingClientRect().top - scrollY) / (16 * unit) - 1.375 - .75 / unit - 3 * 2.5;
+    let spare = Math.floor(room / 1.25 + .01) - all.reduce((sum, rows) => sum + Math.max(0, rows.length - 1), 0);
+    const most = Object.fromEntries(Object.entries(lanes).map(([engine, rows]) => [engine, rows.length]));
+    for (; spare < 0; spare++) {
+      const fullest = Object.keys(most).reduce((a, b) => most[b] > most[a] ? b : a);
+      if (most[fullest] < 2) break;
+      most[fullest]--;
+    }
+    for (const engine in lanes) if (most[engine] < lanes[engine].length) lanes[engine] = inRows(lanes[engine].flat(), most[engine]);
+  }
+  for (const engine of Object.keys(LANES)) {
+    const rows = lanes[engine], mine = rows.flat().sort((a, b) => a.start - b.start), lane = $("lane-" + engine);
     const step = 20 * unit, height = Math.max(40 * unit, 20 * unit + rows.length * step);
     lane.style.height = height + "px";
     const top = (height - rows.length * step + 4 * unit) / 2;
@@ -657,10 +697,13 @@ function endText(a, detailed) {
   return "Failed: " + (a.failure || a.reason || "something went wrong") + until;
 }
 
+const UNCHANGED = "No file changed yet after 5 minutes";
+
 function showSteps(button) {
   const a = button.agent, list = button.querySelector(".steps");
   const text = hasEnded(a) ? endText(a) : a.waitingFor ? "Waiting for " + a.waitingFor : last(a.steps) || "Starting";
-  sync(list, [text], (_, i) => i, () => el("span"), setText);
+  const lines = !a.unchanged || hasEnded(a) ? [text] : oneScreenOnly() ? [UNCHANGED] : [UNCHANGED, text];
+  sync(list, lines, (_, i) => i, () => el("span"), setText);
 }
 
 function updateAgent(button, a, parent) {
@@ -742,6 +785,7 @@ function updateRow(row, { chat, children }) {
 /* A television shows one screen of agents at a time, the working ones first, and a button for the rest. */
 
 let screen = 0;
+const oneScreenOnly = () => TV && document.documentElement.classList.contains("wide");
 
 function inScreens(rows, room) {
   const card = Math.max(4.5, 4 / unit) + .5, chat = Math.max(6, card), screens = [[]];
@@ -763,15 +807,17 @@ function inScreens(rows, room) {
 }
 
 function oneScreen(rows) {
-  const root = document.documentElement.classList, more = $("more");
-  if (!TV || !root.contains("wide")) {
+  const more = $("more");
+  if (!oneScreenOnly()) {
     more.hidden = true;
     return rows;
   }
   const active = row => row.chat?.state === "working" || row.children.some(a => a.state === "working");
   rows = [...rows].sort((a, b) => active(b) - active(a));
   const top = document.querySelector(".top").offsetTop + document.querySelector(".top").offsetHeight;
-  const room = (innerHeight * .96 - top) / (16 * unit) - .9;
+  // Below the agents come the waiting chats, or the button for more, and the last hour with one row per lane.
+  const waits = !$("waiting").hidden, line = Math.max(3.4, 4 / unit) + .6, hour = (waits ? .6 : 1.1) + 3 * 2.5 + 1.375 + .75 / unit;
+  const room = (innerHeight * .96 - top) / (16 * unit) - .9 - hour - (waits ? line : 0);
   let screens = inScreens(rows, room);
   // What has ended makes room for what is still going on.
   for (let i = rows.length - 1; i >= 0 && screens.length > 1; i--) {
@@ -783,7 +829,7 @@ function oneScreen(rows) {
     }
   }
   rows = rows.filter(row => row.chat || row.children.length);
-  if (screens.length > 1) screens = inScreens(rows, room - Math.max(3.4, 4 / unit) - .75);
+  if (screens.length > 1 && !waits) screens = inScreens(rows, room - line);
   screen = Math.min(screen, screens.length - 1);
   const later = [].concat(...screens.slice(screen + 1).map(rows => rows.map(row => row.children.length || 1))).reduce((sum, n) => sum + n, 0);
   more.hidden = screens.length < 2;
@@ -822,10 +868,11 @@ function showAgents(agents, past) {
   if (terminal.length) rows.push({ label: "Started from a terminal", children: terminal });
   $("empty").hidden = !!agents.length;
   $("agents").hidden = !rows.length;
+  $("waiting").hidden = !waiting.length;
   sync($("agents"), oneScreen(rows), row => row.chat ? "chat:" + row.chat.id : row.label, newRow, updateRow);
 
-  $("waiting").hidden = !waiting.length;
-  sync(document.querySelector(".waiting"), waiting, a => a.id,
+  // The line below the headline has the full number of them.
+  sync(document.querySelector(".waiting"), oneScreenOnly() ? waiting.slice(0, 3) : waiting, a => a.id,
     a => {
       const button = el("button", "", logo(a.engine, 16), el("span", "title"), el("span", "soft"));
       button.type = "button";
@@ -1061,8 +1108,8 @@ function showAgent(a) {
   usual.hidden = !(a.usual && a.state === "working");
   if (usual.hidden) delete usual.dataset.usual;
   else Object.assign(usual.dataset, { usual: a.usual, from: a.since });
-  $("agent-reason").hidden = !(ended && a.reason && a.status !== "stopped");
-  setText($("agent-reason"), a.reason || "");
+  $("agent-reason").hidden = !(ended ? a.reason && a.status !== "stopped" : a.unchanged);
+  setText($("agent-reason"), ended ? a.reason || "" : UNCHANGED + ".");
   $("open-folder").hidden = VIEW || !a.cwd;
   if (!can) $("confirm").hidden = true;
   $("stop").hidden = !can || !$("confirm").hidden;
@@ -1409,11 +1456,11 @@ async function poll() {
     runs = data.runs;
     usageAt = data.usage.at;
     newest = data;
+    $("memory").hidden = !data.memory;  // before the agents, which fill the rest of a television
+    setText($("memory"), data.memory);
     showAgents(data.agents, data.history);
     setText($("open-share"), data.asking ? "Share, " + data.asking + " waiting" : "Share");
     showUsage(data.usage);
-    $("memory").hidden = !data.memory;
-    setText($("memory"), data.memory);
     showLive();
     showActions();
     if (again) openAgain(data.agents);

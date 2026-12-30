@@ -517,7 +517,7 @@ def reduced(state):
     """Only what is listed here leaves the PC: no paths, addresses, prompts, commands or error texts."""
     def agent(a):
         return {
-            **{k: a.get(k) for k in ("id", "kind", "engine", "model", "state", "since", "parent", "usual", "duration", "status", "failure", "until")},
+            **{k: a.get(k) for k in ("id", "kind", "engine", "model", "state", "since", "parent", "usual", "unchanged", "duration", "status", "failure", "until")},
             "title": public_title(a), "cwd": public_folder(a["cwd"]), "steps": [public_step(step) for step in a["steps"][-1:]],
         }
 

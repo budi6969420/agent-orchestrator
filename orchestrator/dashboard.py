@@ -358,7 +358,7 @@ def delegated_agents(past):
             "delegate", run["engine"], run.get("model") or model, run["title"], run["cwd"], "working", run["started"],
             steps, run["id"], run.get("parent"),
         ))
-        found[-1].update(usual=usual_time(past, run["engine"], run.get("task_type")), **naming(run))
+        found[-1].update(usual=usual_time(past, run["engine"], run.get("task_type")), unchanged=path.with_suffix(".unchanged").exists(), **naming(run))
     phoning = load(CALLING)
     if phoning and on_the_phone(phoning):
         found.append(agent("call", "claude", None, "Calling you", str(phoning.get("cwd") or ""), "working", phoning["started"],

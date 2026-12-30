@@ -84,6 +84,10 @@ if mode == "bench": pathlib.Path("saw_hidden.txt").write_text(str(pathlib.Path("
 if mode == "partial":
     pathlib.Path("partial.txt").write_text("half")
     error, code = "boom, request id 1429401", 1
+if mode in ("nested", "nested_and_outer"):
+    pathlib.Path("sub/x.txt").write_text("half")
+    if mode != "nested": pathlib.Path("partial.txt").write_text("half")
+    error, code = "boom", 1
 if mode == "sleep":
     pathlib.Path("started.txt").write_text(str(os.getpid()))
     end = time.time() + 14
@@ -1145,6 +1149,7 @@ def network_page_only_shows(s):
     (active / "r.json").write_text(json.dumps({
         "id": "r", "engine": "codex", "model": "m", "task_type": WRITE, "titled": True, "title": f"Look at {s.tmp / 'secret-place' / 'shop'} and /etc/secret-place/x", "pid": os.getpid(),
         "cwd": str(s.tmp / "secret-place" / "shop"), "started": time.time(), "deadline": time.time() + 99, "stream": str(run_file), "parent": "chat-1"}))
+    (active / "r.unchanged").touch()
     (s.logs / "delegate.log.jsonl").write_text(json.dumps({
         "time": d.stamp(), "engine": "agy", "title": "Broken hunter2", "task_type": WRITE, "status": "other_error", "duration_s": 5, "parent": "chat-1",
         "reason": "hunter2 in /secret-place", "cwd": str(s.tmp / "secret-place" / "shop"), "output_path": str(s.logs / "runs" / "bad.txt")}) + "\n")
@@ -1176,6 +1181,7 @@ def network_page_only_shows(s):
         state = json.loads(text)
         assert code == 200 and "secret-place" not in text and "hunter2" not in text and "deploy" not in text, text
         assert {a["title"]: a["steps"] for a in state["agents"]} == {"chat-1": ["Working"], "Look at": ["Running a command"], "Tests and debugging": []}, state
+        assert [a["title"] for a in state["agents"] if a["unchanged"]] == ["Look at"], state
         assert all("reason" not in a for a in state["agents"]) and "asking" not in state
 
         before = (s.logs / "share.json").read_bytes()
@@ -1530,6 +1536,31 @@ def low_codex_quota_is_skipped(s):
     assert "5% left" in s.run("--status", codex_used="95")[1]["quota"]["codex"]
 
 
+def larger_tasks_need_more_quota(s):
+    large = "architecture_or_multifile"
+    for edit in (no_saving, lambda cfg: (no_saving(cfg), cfg.pop("min_remaining_pct_by_task"))):  # an older routes.json has no such key
+        r = s.run(codex_used="80", task=large, edit=edit)[1]
+        assert statuses(r) == ["low_quota", "success"] and "minimum is 25% for " + large in r["attempts"][0]["reason"], r
+    assert statuses(s.run(codex_used="75", task=large, edit=no_saving)[1]) == statuses(s.run(codex_used="80", edit=no_saving)[1]) == ["success"]
+    routes = s.run("--dry-run", codex_used="80", ranks=CODEX_FIRST, edit=no_saving)[1]["routes"]
+    assert (routes[large]["chosen"], routes[WRITE]["chosen"]) == ("agy", "codex") and "minimum is 25%" in routes[large]["reason"], routes
+    r = s.run("--task-type", large, "--cwd", str(s.cwd), "--engine", "codex", edit=no_saving)[1]
+    assert s.run("--resume", r["session"], codex_used="80", edit=no_saving)[0] == 0, "a running conversation keeps the normal minimum"
+    for bad in (25, {"nope": 1}, {large: -1}, {large: True}):
+        assert "min_remaining_pct_by_task" in s.run(edit=lambda cfg: cfg.update(min_remaining_pct_by_task=bad))[1]["error"], bad
+
+
+def only_agy_is_told_to_ignore_its_plugins(s):
+    def prompt(engine, task=WRITE, edit=None, **options):
+        return json.loads(s.run(ranks=[engine], task=task, edit=edit, **{engine: "echo"}, **options)[1]["output"])["prompt"]
+
+    note = d.PROMPT_NOTES["agy"]
+    assert json.loads((HERE / "routes.json").read_text(encoding="utf-8"))["engines"]["agy"]["prompt_note"] == note
+    assert prompt("agy") == prompt("agy", edit=lambda cfg: cfg["engines"]["agy"].pop("prompt_note")) == note + " hi"
+    assert prompt("codex") == prompt("agy", "browser_or_apps") == prompt("agy", edit=lambda cfg: cfg["engines"]["agy"].update(prompt_note="")) == "hi"
+    assert "prompt_note" in s.run(edit=lambda cfg: cfg["engines"]["agy"].update(prompt_note=5))[1]["error"]
+
+
 def task_args_apply_to_their_task_only(s):
     def edit(cfg):
         cfg["engines"]["codex"]["task_args"] = {WRITE: ["-c", "effort=low"]}
@@ -1574,7 +1605,7 @@ def cmd_shim_rejects_an_unsafe_prompt(s):
     if os.name == "nt":
         assert code == 3 and "refusing" in r["attempts"][0]["reason"], r
     else:
-        assert json.loads(r["output"])["prompt"] == prompt, r
+        assert json.loads(r["output"])["prompt"].endswith("\n\n" + prompt), r
 
 
 def long_output_is_truncated(s):
@@ -1597,12 +1628,105 @@ def dirty_tree_is_protected(s):
     code, r = s.run()
     assert code == 4 and "--allow-dirty" in r["error"], r
     args = ("--task-type", WRITE, "--cwd", str(s.cwd), "--allow-dirty")
-    code, r = s.run(*args, codex="partial")
-    assert code == 3 and statuses(r) == ["other_error"] and s.git("stash", "list") == "", r
+    code, r = s.run(*args, codex="partial", ranks=["codex"])
+    assert code == 3 and statuses(r) == ["other_error"] and s.git("stash", "list") == "" and r["partial"] and r["session"] == "codex-session", r
+    assert (r["files_changed_by_run"], r["dirty_before"]) == ({"partial.txt": "added"}, ["a.txt"]) and "changed_by_run_and_dirty_before" not in r, r
     assert (s.cwd / "a.txt").read_text() == "my own edit"
     (s.cwd / "partial.txt").unlink()
     code, r = s.run(*args, codex="write")
     assert code == 0 and "new.txt" in r["files_changed"] and "a.txt" not in r["files_changed"], r
+
+
+def unfinished_edits_are_handed_over(s):
+    s.repo()
+    args = ("--task-type", WRITE, "--cwd", str(s.cwd), "--allow-dirty")
+    (s.cwd / "partial.txt").write_text("mine")
+    (s.cwd / "\u00fc b.txt").write_text("mine")
+    code, r = s.run(*args, agy="partial", codex="echo", ranks=AGY_FIRST)
+    assert (code, statuses(r)) == (0, ["other_error", "success"]) and (s.cwd / "partial.txt").read_text() == "half" and not s.git("stash", "list"), r
+    assert r["files_changed_by_run"] == {"partial.txt": "modified"} and sorted(r["dirty_before"]) == ["partial.txt", "\u00fc b.txt"], r
+    assert r["changed_by_run_and_dirty_before"] == ["partial.txt"], r
+    told = json.loads(r["output"])["prompt"]
+    assert told.endswith(" hi") and "agy ended with other_error (boom, request id 1429401)" in told, told
+    assert "partial.txt (modified, had uncommitted edits before)" in told and "b.txt" not in told and "keep what is right" in told, told
+
+    (s.cwd / "partial.txt").unlink()
+    (s.cwd / "\u00fc b.txt").unlink()
+    code, r = s.run(*args, agy="partial", ranks=["agy", d.SUBAGENT])  # the tree was clean, but --allow-dirty never stashes
+    assert code == 2 and "partial.txt (added)" in r["handover"] and r["files_changed_by_run"] == {"partial.txt": "added"} and not s.git("stash", "list"), r
+    assert "handover" not in s.run(*args, agy="empty", ranks=["agy", d.SUBAGENT])[1]
+    assert "changed while it ran" in r["handover"] and "never revert or delete" in r["handover"], r
+    names = {"R&D 100%.txt": "added", **{f"{i:04}.txt": "added" for i in range(5000)}}
+    told = d.handover_text([("agy", "timeout", 'x, it was running: a "b"', names), ("codex", "timeout", "x", {"R&D.txt": "added"})], ())
+    shown = told.count(".txt (added)")
+    assert 100 < shown < 200 and len(told) < 4000 and f" and {5001 - shown} more, see git status." in told and "ran: 1 more, see git status." in told, told
+    assert not re.search(d.CMD_UNSAFE, told)
+
+    for i in range(203):
+        (s.cwd / f"{i}.txt").write_text("mine")
+    (s.cwd / "partial.txt").write_text("mine")  # sorted behind the paths that are shown
+    r = s.run(*args, agy="partial", ranks=["agy"])[1]
+    assert (len(r["dirty_before"]), r["dirty_before_not_shown"], r["changed_by_run_and_dirty_before"]) == (200, 4, ["partial.txt"]), r
+    assert "files_changed_by_run_not_shown" not in r and d.capped("x", names)["x_not_shown"] == 4801 and len(d.capped("x", names)["x"]) == 200
+    s.git("clean", "-fdq")
+
+    inner = s.cwd / "sub"  # a snapshot does not see into a repository inside the project
+    inner.mkdir()
+    (inner / "x.txt").write_text("x")
+    for command in (("init", "-q"), ("add", "-A"), ("commit", "-qm", "init")):
+        s.git("-C", "sub", *command)
+    s.git("add", "-A")
+    s.git("commit", "-qm", "sub")
+    for mode in ("nested", "nested_and_outer"):
+        s.git("-C", "sub", "checkout", "-q", ".")
+        code, r = s.run(*args, agy=mode, ranks=AGY_FIRST)
+        assert code == 3 and statuses(r) == ["other_error"] and "unknown" in r["reason"] and r["partial"] and r["files_changed_by_run"] is None, r
+
+    (s.cwd / ".git" / "index").write_text("broken")  # now nobody knows what a run changes
+    code, r = s.run(*args, agy="partial", ranks=AGY_FIRST)
+    assert code == 3 and statuses(r) == ["other_error"] and "unknown" in r["reason"] and r["files_changed_by_run"] is None, r
+
+
+def a_run_without_changes_is_pointed_out(s):
+    s.repo()
+    flag, stop, said = s.tmp / "r.unchanged", threading.Event(), []
+    watcher = threading.Thread(target=d.watch_for_changes, args=(s.cwd, s.cwd, d.snapshot(s.cwd, s.cwd), flag, stop, lambda: said.append(1), 0.1, 0.1))
+    watcher.start()
+    wait_for(flag.exists)
+    time.sleep(0.5)
+    (s.cwd / "a.txt").write_text("changed")
+    watcher.join(20)
+    assert said == [1] and not flag.exists() and not watcher.is_alive(), "said once, and taken back after the first change"
+
+    assert d.snapshot(s.cwd, s.cwd, 0.0001) is None, "a git that hangs is given up"
+
+    code = "import sys; sys.path.insert(0, sys.argv.pop(1)); import delegate as d; d.UNCHANGED_SECONDS = 0.2; sys.exit(d.main(sys.argv[1:]))"
+
+    def run(task, code=code):
+        args = s.prepare("--task-type", task, "--cwd", str(s.cwd), "--allow-dirty", "--prompt", "hi", agy="hang", ranks=["agy"], task=task,
+                         edit=lambda cfg: cfg["engines"]["agy"].update(stall_seconds=2))
+        return subprocess.Popen([sys.executable, "-c", code, str(HERE), *args], env=s.run_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                creationflags=d.NO_WINDOW)
+
+    # In a huge project a look takes long. It is then taken less often, and the end of a run does not wait for it.
+    slow = ("import sys, threading, time; sys.path.insert(0, sys.argv[1]); import delegate as d; from pathlib import Path; looks, stop = [], threading.Event()\n"
+            "d.snapshot = lambda *_: (looks.append(1), time.sleep(0.4))\n"
+            "threading.Timer(2.5, stop.set).start(); d.watch_for_changes(None, None, 1, Path('no-such-flag'), stop, None, 0.1, 0.1); print(len(looks))")
+    slower = code.replace("sys.exit(", "import time; real = d.snapshot; d.snapshot = lambda *a: time.sleep(9) if a[2:] else real(*a); sys.exit(")
+    looks = subprocess.Popen([sys.executable, "-c", slow, str(HERE)], stdout=subprocess.PIPE, text=True, creationflags=d.NO_WINDOW)
+    with run(WRITE, slower) as p:
+        assert all(a["duration_s"] < 6 for a in json.loads(p.communicate()[0])["attempts"]), "the run waited for the look"
+    assert looks.communicate()[0].strip() == "1"
+
+    add_chat(s)
+    with Hub(s) as hub, run(WRITE) as p:
+        shown = lambda: next((a for a in hub.get("/api/state")["agents"] if a["kind"] == "delegate" and a["state"] == "working"), {})
+        wait_for(lambda: shown().get("unchanged"))
+        out, err = p.communicate()
+    assert err.splitlines() == ["no file changed yet after 5 minutes"] and len(json.loads(out)["attempts"]) == 2, err
+    assert not list((s.logs / "active").iterdir())
+    with run(REVIEW) as p:
+        assert p.communicate()[1] == "", "a read-only run changes nothing"
 
 
 def review_is_read_only_and_allows_a_dirty_tree(s):
@@ -1926,6 +2050,7 @@ def learning_filters_checks_and_updates_taste(s):
     state = json.loads((s.logs / "learned.json").read_text(encoding="utf-8"))
     state["last_run"] = time.time() - 90000
     (s.logs / "learned.json").write_text(json.dumps(state), encoding="utf-8")
+    written = (s.logs / "learned.json").stat().st_mtime_ns
     no_learn = s.taste.with_name("no-learning")
     no_learn.write_text("", encoding="utf-8")
     hook_env = {**s.env, "STUB_LEARN_IN": str(sent_file), "STUB_CLAUDE": json.dumps({"rules": [], "problems": []})}
@@ -1935,8 +2060,10 @@ def learning_filters_checks_and_updates_taste(s):
     assert run_learn("--if-due").returncode == 0 and not sent_file.exists()
     no_learn.unlink()
     subprocess.run([sys.executable, str(HERE / "done.py")], input='{"session_id":"none"}', text=True, check=True, env=hook_env, creationflags=d.NO_WINDOW)
-    wait_for(lambda: json.loads((s.logs / "learned.json").read_text(encoding="utf-8"))["last_run"] > time.time() - 30)
+    # Windows refuses to replace a file that somebody reads, so only look at its date until the learner is done.
+    wait_for(lambda: (s.logs / "learned.json").stat().st_mtime_ns != written)
     wait_for(lambda: not (s.logs / "learn.lock").exists())
+    assert json.loads((s.logs / "learned.json").read_text(encoding="utf-8"))["last_run"] > time.time() - 30
 
     # A full list takes no new rule, but a better one may replace a learned one, never one typed by hand.
     s.taste.write_text("## Everywhere\n- Learned rule.\n" + "".join(f"- Typed rule {i}.\n" for i in range(27)), encoding="utf-8")
@@ -2064,6 +2191,14 @@ def status_reports_track_record(s):
         "codex": {WRITE: {"runs": 3, "failures": 1, "corrections": 1, "median_duration_s": 14.0}},
         "agy": {REVIEW: {"runs": 2, "failures": 0, "corrections": 0, "median_duration_s": 6.0}},
     }, r["track_record"]
+    assert r["typical_durations"] == {}, "too few runs to tell"
+
+    def row(seconds, **more):
+        return {"engine": "codex", "task_type": WRITE, "status": "success", "duration_s": seconds, "session": None, **more}
+
+    rows = [row(100), row(200), row(300, status="timeout", session="x"), row(100, continued=True, session="x"),
+            row(5, resumed=True), row(9999, status="other_error"), row(9999, bench=True), row(50, engine="agy"), row(60, engine="agy")]
+    assert d.typical_durations(rows) == {"codex": {WRITE: {"runs": 3, "median_s": 200, "slow_s": 360}}}, "a continued run counts as a whole"
 
 
 WATCHER = r"""
@@ -2683,7 +2818,7 @@ def projects_list_refreshes_and_preserves_hand_written_lines(s):
 
 
 CASES = [  # the slow ones first, so that the last seconds are not spent waiting for one of them
-    bench_runs_in_a_fresh_export_without_touching_the_repo, projects_list_refreshes_and_preserves_hand_written_lines,
+    bench_runs_in_a_fresh_export_without_touching_the_repo, a_run_without_changes_is_pointed_out, unfinished_edits_are_handed_over, projects_list_refreshes_and_preserves_hand_written_lines,
     learning_filters_checks_and_updates_taste, bad_config_and_usage_exit_4, second_write_run_is_refused_until_the_first_is_settled,
     the_phone_rings_only_when_it_may, watchers_share_one_low_line, cut_off_run_is_continued_once, second_cut_ends_the_run, a_limit_only_stops_its_own_pool,
     first_choice_succeeds, rate_limit_cools_down_and_falls_back, rate_limit_uses_the_stated_reset_time,
@@ -2701,6 +2836,7 @@ CASES = [  # the slow ones first, so that the last seconds are not spent waiting
     nobody_gets_an_answer_before_it_is_clear_where_the_pc_is, only_a_watching_television_keeps_the_pc_awake,
     usage_is_checked_once_a_minute_or_when_somebody_looks, a_viewer_keeps_the_dashboard_running,
     all_engines_fail, subagent_route,
+    larger_tasks_need_more_quota, only_agy_is_told_to_ignore_its_plugins,
     low_agy_quota_is_skipped, low_codex_quota_is_skipped, task_args_apply_to_their_task_only,
     old_run_files_are_deleted, prompt_arrives_intact_and_api_keys_do_not, cmd_shim_rejects_an_unsafe_prompt,
     long_output_is_truncated, partial_edits_are_stashed, dirty_tree_is_protected,

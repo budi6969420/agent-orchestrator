@@ -37,15 +37,26 @@ API_KEY_VARS = {
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 CALLER = "ORCH_CALLER"  # set for the Claude that phones the user, so that our hooks leave it alone
 CALL_PREFIX = "orch-call-"  # its folder, which also tells its transcript from those of real chats
+CMD_UNSAFE = r'[\r\n"%&|<>^]'  # what cmd.exe cuts off or interprets
 NO_CWD_LOOKUP = "NoDefaultCurrentDirectoryInExePath"
 MAX_SCAN_FILES = 20000
 KEEP_RUNS_DAYS = 30
 MAX_PREFERENCES_CHARS = 5000
 MODEL_COOLDOWN_HOURS = 6
 STALL_SECONDS = 480  # longer than a normal long test run
+UNCHANGED_SECONDS, LOOK_AGAIN_SECONDS = 300, 60  # when to say that a write run changed no file yet, and how often to look again
+SLOW_GIT_SECONDS = 20  # when the look at a running engine gives up
+MAX_HANDOVER_CHARS = 3000  # for file names. agy gets its prompt on the command line, which has a limit
+MAX_LISTED = 200
 STALLED = "stalled"
 ENDED = "ended"
 DENIED = "stopped halfway, it was not allowed to use: "
+# For a routes.json that is older than these settings.
+MIN_REMAINING_BY_TASK = {"architecture_or_multifile": 25}
+PROMPT_NOTES = {
+    "agy": "Ignore your plugin skills, use only what the project and this prompt give you, including files it names, and do not download tools."
+}
+SKILL_TASK = "browser_or_apps"  # works through a skill, so it gets no such note
 DEFAULT_PREFERENCES = ("~/.claude/orchestrator/taste.md",)
 TASTE_PREAMBLE = (
     "# How you like things\n"
@@ -96,10 +107,13 @@ def config_problems(cfg):
     bad = []
     if cfg.get("version") != 1:
         bad.append("version must be 1")
+
+    def number(value):
+        return not isinstance(value, bool) and isinstance(value, (int, float)) and value >= 0
+
     minimums = {key for key in cfg if key.endswith("_min_remaining_pct")}
     for key in sorted(minimums | ({"save_below_pct"} & cfg.keys()) | {"cooldown_minutes", "agy_min_remaining_pct", "timeout_seconds", "max_output_chars"}):
-        value = cfg.get(key)
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        if not number(cfg.get(key)):
             bad.append(f"{key} must be a non-negative number")
     for key in ("rate_limit_patterns", "auth_error_patterns"):
         if not strings(cfg.get(key)):
@@ -109,6 +123,9 @@ def config_problems(cfg):
     engines, routes = cfg.get("engines"), cfg.get("routes")
     if not isinstance(engines, dict) or not isinstance(routes, dict):
         return bad + ["engines and routes must be objects"]
+    by_task = cfg.get("min_remaining_pct_by_task", {})
+    if not isinstance(by_task, dict) or any(task not in routes or not number(value) for task, value in by_task.items()):
+        bad.append("min_remaining_pct_by_task must map existing routes to non-negative numbers")
     for name, spec in engines.items():
         if not isinstance(spec, dict) or not strings(spec.get("write")) or not strings(spec.get("read_only")):
             bad.append(f"engine '{name}' needs 'write' and 'read_only' command lists")
@@ -135,6 +152,8 @@ def config_problems(cfg):
         stall = spec.get("stall_seconds", 1)
         if isinstance(stall, bool) or not isinstance(stall, (int, float)) or stall <= 0:
             bad.append(f"engine '{name}' stall_seconds must be a positive number")
+        if not isinstance(spec.get("prompt_note", ""), str):
+            bad.append(f"engine '{name}' prompt_note must be text")
         if not valid_pools(spec.get("pools", [])):
             bad.append(f"engine '{name}' pools must be a list of objects with a name, and valid patterns for model and quota_row_pattern")
         task_args = spec.get("task_args", {})
@@ -156,7 +175,7 @@ def config_problems(cfg):
     if not isinstance(read_only, list) or any(t not in routes for t in read_only):
         bad.append("read_only_task_types must list existing routes")
     memory, phone = cfg.get("memory", {}), cfg.get("phone", {})
-    if not isinstance(memory, dict) or any(isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0 for v in memory.values()):
+    if not isinstance(memory, dict) or any(not number(v) for v in memory.values()):
         bad.append("memory must map min_free_gb and min_commit_gb to numbers")
     if not isinstance(phone, dict) or any(not isinstance(v, str) or not v for v in phone.values()):
         bad.append("phone must map model and effort to names")
@@ -309,7 +328,7 @@ def build_argv(template, binary, values):
     argv = [binary] + [re.sub(r"\{(prompt|cwd|outfile|session)\}", lambda m: values[m[1]], a) for a in template[1:]]
     if binary.lower().endswith((".cmd", ".bat")):
         # cmd.exe cuts arguments at a newline and executes what follows an ampersand.
-        unsafe = next((a for a in argv[1:] if re.search(r'[\r\n"%&|<>^]', a)), None)
+        unsafe = next((a for a in argv[1:] if re.search(CMD_UNSAFE, a)), None)
         if unsafe is not None:
             raise ValueError(
                 f"refusing to pass {unsafe[:60]!r} to a .cmd file, cmd.exe would mangle it; "
@@ -400,7 +419,7 @@ def continuation(status, reason, command):
         text += " Do not try that command again, find another way."
     elif command:
         # Without what cmd.exe would interpret, see build_argv().
-        shown = re.sub(r'["%&|<>^]', " ", command)
+        shown = re.sub(CMD_UNSAFE, " ", command)
         text += f" This command never came back: {shown} . Run long commands in the foreground with their own time limit."
     return text + " Continue from where you are and finish the task."
 
@@ -596,29 +615,32 @@ def delete_old_runs(runs):
 # ---------------------------------------------------------------- working tree
 
 
-def git(root, *args, env=None):
-    """Return stripped stdout, or None if git is missing or the command fails."""
+def git(root, *args, env=None, timeout=None):
+    """Return stripped stdout, or None if git is missing, the command fails or takes longer than the timeout."""
     binary = shutil.which("git")
     if not binary:
         return None
-    r = subprocess.run([binary, "-C", str(root), *args], capture_output=True, stdin=subprocess.DEVNULL, env=env,
-                       creationflags=NO_WINDOW)
+    try:
+        r = subprocess.run([binary, "-C", str(root), *args], capture_output=True, stdin=subprocess.DEVNULL, env=env, timeout=timeout,
+                           creationflags=NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        return None
     return r.stdout.decode("utf-8", "replace").strip() if r.returncode == 0 else None
 
 
-def snapshot(root, cwd):
-    """Identify the state of the working tree. None means unknown.
+def snapshot(root, cwd, timeout=None):
+    """Identify the state of the working tree. None means unknown, also when one git command takes longer than the timeout.
 
     In git this is a tree hash built in a throwaway index, so edits show up even if the tree was already dirty.
     """
     if root:
         with tempfile.TemporaryDirectory() as tmp:
             index = Path(tmp) / "index"
-            real = Path(root) / (git(root, "rev-parse", "--git-path", "index") or "")
+            real = Path(root) / (git(root, "rev-parse", "--git-path", "index", timeout=timeout) or "")
             if real.is_file():
                 shutil.copy2(real, index)
             env = {**os.environ, "GIT_INDEX_FILE": str(index)}
-            return None if git(root, "add", "-A", env=env) is None else git(root, "write-tree", env=env)
+            return None if git(root, "add", "-A", env=env, timeout=timeout) is None else git(root, "write-tree", env=env, timeout=timeout)
     files = {}
     for folder, _, names in os.walk(cwd):
         for name in names:
@@ -639,6 +661,86 @@ def describe_changes(root, before, after):
     if root:
         return git(root, "diff", "--stat", before, after) or ""
     return "\n".join(sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))[:200])
+
+
+CHANGES = {"A": "added", "D": "deleted"}
+
+
+def changed_files(root, before, after):
+    """Return {path: added, modified or deleted} between two snapshots, or None if one is unknown. In git the paths start at its root."""
+    if before is None or after is None:
+        return None
+    if not root:
+        return {p: "added" if p not in before else "deleted" if p not in after else "modified"
+                for p in sorted(before.keys() | after.keys()) if before.get(p) != after.get(p)}
+    listed = git(root, "diff-tree", "-r", "--no-renames", "--name-status", "-z", before, after)
+    if listed is None:
+        return None
+    parts = listed.split("\0")
+    return {path: CHANGES.get(kind, "modified") for kind, path in zip(parts[::2], parts[1::2])}
+
+
+def dirty_files(root, head, before):
+    """The paths that differed from HEAD in this snapshot, or None if that is unknown."""
+    if not root or before is None:
+        return None
+    if head:
+        found = changed_files(root, head, before)
+        return None if found is None else list(found)
+    listed = git(root, "ls-tree", "-r", "--name-only", "-z", before)  # nothing is committed yet
+    return None if listed is None else [path for path in listed.split("\0") if path]
+
+
+def capped(name, found):
+    """A list for the result, which goes into the context of a chat. What does not fit is counted, never dropped silently."""
+    if not found or len(found) <= MAX_LISTED:
+        return {name: found}
+    first = list(found)[:MAX_LISTED]
+    return {name: {path: found[path] for path in first} if isinstance(found, dict) else first, name + "_not_shown": len(found) - MAX_LISTED}
+
+
+def handover_text(runs, dirty):
+    """What the next agent is told about unfinished edits. runs holds (engine, status, reason, {path: change})."""
+    told, dirty, room = [], set(dirty), MAX_HANDOVER_CHARS
+    for engine, status, reason, files in runs:
+        # On one line and without what cmd.exe would interpret, see build_argv().
+        why = " ".join(re.sub(CMD_UNSAFE, " ", reason.partition(", it was running: ")[0]).split())
+        names = []
+        for path, change in files.items():
+            name = f"{path} ({change}{', had uncommitted edits before' if path in dirty else ''})"
+            if len(name) <= room and not re.search(CMD_UNSAFE, name):
+                names.append(name)
+                room -= len(name) + 2
+        more = [f"{len(files) - len(names)} more, see git status"] if len(names) < len(files) else []
+        told.append(f"{engine} ended with {status} ({why}). These files changed while it ran: {' and '.join([', '.join(names)] * bool(names) + more)}.")
+    return ("The task below was started before you in this same folder and is not finished. " + " ".join(told)
+            + " The paths start at the top of the project. Check these edits first, keep what is right and finish the task."
+            + " Some edits may be the user's: never revert or delete what does not belong to the task.")
+
+
+def put_before(text, prompt):
+    """On one line if the prompt is one, because a .cmd file cannot take more."""
+    return text + ("\n\n" if "\n" in prompt else " ") + prompt
+
+
+def watch_for_changes(root, cwd, before, flag, stop, say, first, again):
+    """Say once if a write run has changed no file yet. The file `flag` exists for Dispo as long as that is so."""
+    wait = first
+    while not stop.wait(wait):
+        began = time.monotonic()
+        try:
+            after = snapshot(root, cwd, SLOW_GIT_SECONDS)
+            wait = max(again, 10 * (time.monotonic() - began))  # in a large project a look takes the disk away from the engine
+            if stop.is_set() or after is None:
+                continue
+            if after != before:
+                break
+            if not flag.exists():
+                flag.touch()
+                say()
+        except OSError:
+            wait = again  # the engine may be writing that file right now, so look again later
+    discard(flag)
 
 
 def claim(tree):
@@ -796,6 +898,15 @@ def precheck(cfg, engine, models):
     return checks
 
 
+def for_task(cfg, task_type, check):
+    """Apply the higher minimum of a task type to a result of precheck()."""
+    skip, note, left = check
+    minimum = cfg.get("min_remaining_pct_by_task", MIN_REMAINING_BY_TASK).get(task_type, 0)
+    if not skip and left is not None and left < minimum:
+        skip = "low_quota", f"{note}, minimum is {minimum}% for {task_type}"
+    return skip, note, left
+
+
 def check_all(cfg, wanted):
     """Check {engine: models} at once. Returns {engine: {model: check}}."""
     with ThreadPoolExecutor(max(len(wanted), 1)) as pool:
@@ -864,6 +975,8 @@ def delegate(cfg, task_type, prompt, cwd, allow_dirty, title, only_engine=None, 
                 f"How the user likes things. Follow it where it applies, the task above wins if they conflict:\n{prefs}"
             )
     attempts, stashes, warnings = [], [], []
+    start = dirty = files = None  # before the first engine: the snapshot and what was dirty. After the last one: what changed
+    unfinished, ran, warned = [], False, []
     parent = valid_session(os.environ.get("CLAUDE_CODE_SESSION_ID"))
 
     def record(engine, status, reason, duration=0.0, output_path=None, model=None, session=None, continued=False):
@@ -877,19 +990,33 @@ def delegate(cfg, task_type, prompt, cwd, allow_dirty, title, only_engine=None, 
             login = cfg["engines"][engine].get("login_command", f"the {engine} login command")
             warnings.append(f"{engine} is not logged in: run `{login}` in a terminal")
 
+    def report():
+        """The exact files, for write runs."""
+        if read_only or not ran:
+            return {}
+        before = set(dirty or ())
+        mixed = [path for path in files or () if path in before]
+        return {**capped("files_changed_by_run", files), **capped("dirty_before", dirty),
+                **(capped("changed_by_run_and_dirty_before", mixed) if mixed else {})}
+
     def failure(reason, **more):
         if resume:
             reason += "; start again with a complete prompt and without --resume"
         return ALL_FAILED, {
             "engine_used": None, "fallback_triggered": several_engines(), "attempts": attempts, "reason": reason,
-            "output": "", "output_path": None, "files_changed": "", "stash_refs": stashes, "warnings": warnings, **more,
+            "output": "", "output_path": None, "files_changed": "", "stash_refs": stashes, "warnings": warnings, **report(), **more,
         }
 
     def several_engines():
         return len({a["engine"] for a in attempts}) > 1
 
-    def attempt(engine, text, session, continued=False):
-        """Run the engine once and log it. Returns (status, reason, answer, output file, session, command that hangs)."""
+    def say_unchanged():
+        if not warned:
+            warned.append(True)
+            print("no file changed yet after 5 minutes", file=sys.stderr, flush=True)
+
+    def attempt(engine, text, session, before, continued=False):
+        """Run the engine once and log it. before is the snapshot to compare with. Returns (status, reason, answer, output file, session, command that hangs)."""
         stall = cfg["engines"][engine].get("stall_seconds", STALL_SECONDS)
         template = command_template(cfg, engine, task_type, requested_model, session)
         model, started = model_of(engine, template), time.time()
@@ -903,6 +1030,11 @@ def delegate(cfg, task_type, prompt, cwd, allow_dirty, title, only_engine=None, 
             "pid": os.getpid(), "started": started, "deadline": started + cfg["timeout_seconds"] + 60,
             "stream": str(stream), "parent": parent,
         }), encoding="utf-8")
+        ended, watcher = threading.Event(), None
+        if not read_only and before is not None:
+            watcher = threading.Thread(target=watch_for_changes, daemon=True, args=(
+                root, cwd, before, live.with_suffix(".unchanged"), ended, say_unchanged, UNCHANGED_SECONDS, LOOK_AGAIN_SECONDS))
+            watcher.start()
         with tempfile.TemporaryDirectory(prefix="orch-") as tmp:
             outfile = Path(tmp) / "answer.txt"
             values = {"prompt": text, "cwd": str(cwd), "outfile": str(outfile), "session": session}
@@ -915,6 +1047,9 @@ def delegate(cfg, task_type, prompt, cwd, allow_dirty, title, only_engine=None, 
                 record(engine, "other_error", reason, model=model, session=session, continued=continued)
                 return "other_error", reason, "", None, session, ""
             finally:
+                ended.set()
+                if watcher:
+                    watcher.join(0.5)  # it ends by itself after the look it is taking, and then removes its file
                 discard(live)
             answer_text = None
             if any("{outfile}" in a for a in template):
@@ -949,7 +1084,8 @@ def delegate(cfg, task_type, prompt, cwd, allow_dirty, title, only_engine=None, 
 
     ranks = [only_engine] if only_engine else cfg["routes"][task_type]
     models = {e: model_of(e, command_template(cfg, e, task_type, requested_model, resume)) for e in before_subagent(ranks)}
-    checks = {e: found[models[e]] for e, found in check_all(cfg, {e: [m] for e, m in models.items()}).items()}
+    needed = (lambda check: check) if resume else (lambda check: for_task(cfg, task_type, check))
+    checks = {e: needed(found[models[e]]) for e, found in check_all(cfg, {e: [m] for e, m in models.items()}).items()}
     order = prefer(cfg, ranks, checks)
     first = "first choice for this task type"
     if only_engine:
@@ -966,10 +1102,11 @@ def delegate(cfg, task_type, prompt, cwd, allow_dirty, title, only_engine=None, 
             log_attempt(task_type, cwd, title, None, handed, None, parent, bench=bench, titled=titled)
             return DELEGATE, {
                 "delegate_to": SUBAGENT, "task_type": task_type, "reason": why, "attempts": attempts,
-                "stash_refs": stashes, "warnings": warnings,
+                "stash_refs": stashes, "warnings": warnings, **report(),
+                **({"handover": handover_text(unfinished, dirty or ())} if unfinished else {}),
             }
         # An earlier engine may have run for a long time, so its fallback needs a fresh check.
-        skip = (precheck(cfg, engine, [models[engine]])[models[engine]] if any(a["duration_s"] for a in attempts) else checks[engine])[0]
+        skip = (needed(precheck(cfg, engine, [models[engine]])[models[engine]]) if any(a["duration_s"] for a in attempts) else checks[engine])[0]
         if skip:
             record(engine, *skip)
             continue
@@ -978,16 +1115,25 @@ def delegate(cfg, task_type, prompt, cwd, allow_dirty, title, only_engine=None, 
         if root and not read_only and not clean and not allow_dirty:
             raise UsageError(f"{root} has uncommitted changes; commit or stash them, or pass --allow-dirty")
         head, before = root and git(root, "rev-parse", "HEAD"), snapshot(root, cwd)
-        status, reason, answer, output_path, session, command = attempt(engine, prompt, resume)
+        if not ran:
+            start, dirty = before, None if read_only else dirty_files(root, head, before)
+        text, note = prompt, cfg["engines"][engine].get("prompt_note", PROMPT_NOTES.get(engine))
+        if note and not resume and task_type != SKILL_TASK:
+            text = put_before(note, text)
+        if unfinished:
+            text = put_before(handover_text(unfinished, dirty or ()), text)
+        status, reason, answer, output_path, session, command = attempt(engine, text, resume, before)
         if output_path is None:
             continue  # it could not start
         moved = root and git(root, "rev-parse", "HEAD") != head
         if status in ("timeout", "stalled", "denied") and session and may_continue and not moved and "resume_args" in cfg["engines"][engine]:
             may_continue = False
-            again = attempt(engine, continuation(status, reason, command), session, True)
+            again = attempt(engine, continuation(status, reason, command), session, before, True)
             status, reason, answer, output_path, session, command = (*again[:3], again[3] or output_path, *again[4:])
 
-        changes = describe_changes(root, before, snapshot(root, cwd))
+        after, ran = snapshot(root, cwd), True
+        changes = describe_changes(root, before, after)
+        files = None if read_only else changed_files(root, start, after)
         if read_only and changes:
             warnings.append("files in the project changed during this read-only task, check whether that was you")
         if status == "success":
@@ -996,12 +1142,22 @@ def delegate(cfg, task_type, prompt, cwd, allow_dirty, title, only_engine=None, 
             return OK, {
                 "engine_used": engine, "fallback_triggered": several_engines(), "attempts": attempts, "reason": why,
                 "output": answer[:limit] + note, "output_path": str(output_path), "files_changed": changes,
-                "stash_refs": stashes, "warnings": warnings, "session": session,
+                "stash_refs": stashes, "warnings": warnings, "session": session, **report(),
             }
         partial = {} if read_only or not changes else {"partial": True, **({"session": session} if session else {})}
         if root and git(root, "rev-parse", "HEAD") != head:
             return failure(f"{engine} failed after moving HEAD from {head}; inspect {root} before continuing", **partial)
-        if clean and not read_only:
+        if allow_dirty and root and not read_only:
+            own = changed_files(root, before, after)
+            if clean and git(root, "status", "--porcelain") != git(root, "status", "--porcelain", "--ignore-submodules=dirty"):
+                own = files = None  # edits inside a submodule, which a snapshot does not contain
+                partial = {"partial": True, **({"session": session} if session else {})}
+            if own is None:
+                return failure(f"{engine} failed and what it changed in {cwd} is unknown, so no other engine ran", **partial)
+            if own:
+                unfinished.append((engine, status, reason, own))
+                left = partial
+        elif clean and not read_only:
             if git(root, "status", "--porcelain") == "":
                 continue
             message = f"orchestrator: partial {engine} {output_path.stem}"
@@ -1012,9 +1168,12 @@ def delegate(cfg, task_type, prompt, cwd, allow_dirty, title, only_engine=None, 
             listed = (git(root, "stash", "list", "--format=%H %gs") or "").splitlines()
             commit = next((line.split()[0] for line in listed if line.endswith(message)), None)
             stashes.append({"commit": commit, "message": message})
+            files = {}
         elif changes:
             # These may be the user's own edits, so leave them alone. Outside git there is no stash at all.
             return failure(f"{engine} failed and may have left partial edits in {cwd}, so no other engine ran: {changes}", **partial)
+    if unfinished:
+        return failure(f"all engines failed or were skipped, and {unfinished[-1][0]} left partial edits in {cwd}", **left)
     return failure("all engines failed or were skipped")
 
 
@@ -1051,7 +1210,7 @@ def dry_run(cfg, task_type):
         }
     routes = {}
     for task in tasks:
-        checks = {e: found[e][models[e, task]] for e in cfg["routes"][task] if e != SUBAGENT}
+        checks = {e: for_task(cfg, task, found[e][models[e, task]]) for e in cfg["routes"][task] if e != SUBAGENT}
         chosen, why = None, []
         for engine in prefer(cfg, cfg["routes"][task], checks):
             skip = None if engine == SUBAGENT else checks[engine][0]
@@ -1114,6 +1273,31 @@ def track_record(rows):
     }
 
 
+def typical_durations(rows):
+    """How long whole tasks took from start to success, per engine and task type. Corrections with --resume are no whole tasks."""
+    times, cut = {}, {}
+    for row in rows:
+        engine, task, duration, session = (row.get(key) for key in ("engine", "task_type", "duration_s", "session"))
+        if row.get("bench") or row.get("resumed") or not isinstance(engine, str) or not isinstance(task, str):
+            continue
+        if isinstance(duration, bool) or not isinstance(duration, (int, float)) or duration <= 0:
+            continue
+        if row.get("continued"):
+            duration += cut.pop((engine, session), 0)
+        if row.get("status") == "success":
+            times.setdefault(engine, {}).setdefault(task, []).append(duration)
+        elif isinstance(session, str):
+            cut[engine, session] = duration
+    found = {
+        engine: {
+            task: {"runs": len(t), "median_s": round(statistics.median(t)), "slow_s": round(statistics.quantiles(t, n=10, method="inclusive")[-1])}
+            for task, t in tasks.items() if len(t) >= 3
+        }
+        for engine, tasks in times.items()
+    }
+    return {engine: tasks for engine, tasks in found.items() if tasks}
+
+
 def status_report(cfg):
     rows = read_log_rows()
     installed = {name: bool(shutil.which(cfg["engines"][name]["write"][0])) for name in routed_engines(cfg)}
@@ -1125,7 +1309,7 @@ def status_report(cfg):
     return {
         "config": str(ROUTES), "cooldown_file": str(COOLDOWNS), "log_dir": str(LOG_DIR),
         "installed": installed, "quota": left,
-        "cooldowns": read_cooldowns(), "track_record": track_record(rows), "recent_attempts": rows[-5:],
+        "cooldowns": read_cooldowns(), "track_record": track_record(rows), "typical_durations": typical_durations(rows), "recent_attempts": rows[-5:],
     }
 
 

@@ -12,7 +12,7 @@ It sorts each subtask into a type, adds lean-code rules to the prompt, sends it 
 - Shows every running agent in Dispo, a local dashboard: project, model, current step, and the usage left on each account.
 - Continues a run that was cut off once by itself, instead of starting over: after the time limit, after a command that was refused, or when the engine went silent.
 - Uses no permission-bypass flags. Codex runs in its own sandbox. `agy` runs in its `auto` mode, see [Good to know](#good-to-know) for what that does and does not stop.
-- Stashes half-finished edits from a failed engine before the next one starts. It refuses to touch a dirty git tree unless you allow it, and lets only one engine write to a git working tree at a time.
+- Stashes half-finished edits from a failed engine before the next one starts, or hands them over to it with `--allow-dirty`. It refuses to touch a dirty git tree unless you allow it, and lets only one engine write to a git working tree at a time.
 - Has a fresh subagent review every change before Claude Code commits it.
 - Plain Python 3.9+, no packages to install. The self-test, which uses fake CLIs, runs on Linux, macOS and Windows.
 
@@ -113,6 +113,19 @@ Both parts are in the result and the log, the second one with `continued: true`.
 A login problem or a usage limit is never continued.
 If a write run still fails and its edits stay in the project, the result has `partial: true` and the `session`, so the next step can build on them.
 
+Every write run returns `files_changed_by_run` (paths that changed while it ran, with `added`, `modified` or `deleted`) and `dirty_before` (the paths that already differed from the last commit).
+A file in both is also listed in `changed_by_run_and_dirty_before`, because its earlier content is mixed with the run's.
+Edits that you make during the run are in the list too, because nothing shows who made them.
+Files that git ignores are not listed, and edits inside a submodule only count as unknown.
+The lists are `null` where that is unknown, as `dirty_before` always is outside git.
+Each shows at most 200 paths, and `NAME_not_shown` has the number of the rest.
+With `--allow-dirty` in a git project, nothing is ever stashed: the next engine continues in the same tree, and its prompt starts with who worked before, why that ended and which files changed meanwhile.
+It is also told that some edits may be yours and must not be reverted.
+If a Claude subagent is next, the result has the same text as `handover`.
+No other engine runs if the failed one moved `HEAD` or if its changes are unknown.
+
+If a write run has changed no file after 5 minutes, one line on stderr says so, and Dispo shows it under that agent until the first change.
+
 ### Learning
 
 Once a day, `done.py` starts `learn.py --if-due` in the background to learn how you like work done.
@@ -195,6 +208,7 @@ It is off until you switch it on, and other devices can only watch: the network 
 - A phone can put the page on its home screen, where it may ask you to allow it once more.
 
 On a television, such as a Fire TV, the page uses a larger layout by itself.
+Everything fits on one screen: a button shows further agents, at most three waiting chats are listed, and where the timeline has too little room, running work and then the longest runs are shown.
 It works with arrow keys, Enter and Backspace, or with a slow pointer.
 To keep it on the screen, set the screensaver to Never in the Fire TV settings.
 While a television shows the page, a Windows PC does not go to sleep by itself, on battery only above 30 %.
@@ -261,6 +275,8 @@ python3 ~/.claude/orchestrator/delegate.py --clear-cooldown codex
 ```
 
 Apart from `--usage`, it prints one JSON object.
+In `--status`, `typical_durations` shows how long successful tasks took per engine and task type: the number of `runs`, the median, and `slow_s`, which nine out of ten stayed under.
+It needs at least 3 runs, counts a continued run as a whole, and leaves out corrections and benchmarks.
 Exit codes: `0` success, `2` use a Claude subagent, `3` every engine failed, `4` config or usage error.
 
 - `--engine NAME` runs only that engine, with no fallback or subagent.
@@ -299,6 +315,11 @@ When a CLI renames a flag, fix it there.
 - `preferences_files` lists the files added to new task prompts and treated as known rules by `learn.py`, by default `["~/.claude/orchestrator/taste.md"]`.
 - `save_below_pct` moves an engine behind the others once it has less than this much quota left.
 - `codex_min_remaining_pct` and `agy_min_remaining_pct` set how much quota must be left for an engine to be used.
+- `min_remaining_pct_by_task` sets a higher minimum for single task types, by default 25 for `architecture_or_multifile`.
+  The higher of the two counts, except when a conversation is resumed.
+- `prompt_note` in an engine is put before every new prompt for it, except for `browser_or_apps`.
+  By default only `agy` has one, which tells it to ignore its plugin skills.
+  Set it to `""` for none.
 - `stall_seconds` in an engine ends a run whose output has been silent for that long, by default 480.
   It must be longer than your longest test run.
   Silence only counts after the first output, so an engine that prints everything at the end is not affected.
@@ -334,7 +355,7 @@ Run files older than 30 days are deleted.
 - **Read-only reviews:** Codex enforces this with a sandbox. For `agy` it is plan mode, where only read-only git commands are allowed.
 - **Windows, no extra windows:** every program is started without a console window, only **New task** opens one on purpose.
 - **Interrupted runs:** if a write run is killed, the next one on that project is refused and names a marker file. Check that no engine is still running, look at the changes, then delete the file.
-- **Outside git:** there is nothing to stash into, so if an engine fails after changing files the script stops and tells you.
+- **Outside git:** there is nothing to stash into, so if an engine fails after changing files the script stops and tells you, also with `--allow-dirty`.
 - **Codex plugins:** they are turned off for delegated tasks with `--disable plugins`. On the machine this was measured on, that cut the first request from 84 KB to 57 KB and startup from 9 to 4 seconds. Remove the flag if your tasks need a plugin.
 - **Codex quota:** it comes from `codex app-server`, which OpenAI marks as experimental. If that stops working, the quota counts as unknown and the engine is still used.
 
