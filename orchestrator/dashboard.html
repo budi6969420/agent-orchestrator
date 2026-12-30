@@ -1,0 +1,1468 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="token" content="__TOKEN__">
+<title>Dispo</title>
+<link rel="icon" href="/dispo-32.png" sizes="32x32" type="image/png">
+<link rel="icon" href="/dispo.svg" sizes="any" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/dispo-180.png">
+<link rel="manifest" href="/dispo.webmanifest" crossorigin="use-credentials">
+<meta name="theme-color" content="#f4f5f3" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#131618" media="(prefers-color-scheme: dark)">
+<style>
+@font-face { font-family: "Schibsted Grotesk"; src: url("/font.woff2") format("woff2"); font-weight: 400 900; font-display: block; }
+:root {
+  --page: #f4f5f3; --ink: #15181a; --soft: #596064; --faint: #8b9295; --rule: #dadddb; --track: #e4e7e4; --lane: #eaece9;
+  --claude: #c9592f; --codex: #12896a; --agy: #3a6be0;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #131618; --ink: #eceeec; --soft: #a0a7a9; --faint: #747c7f; --rule: #292e31; --track: #262b2e; --lane: #1a1e20;
+    --claude: #dd7a55; --codex: #22a884; --agy: #5a86f0;
+  }
+}
+/* On a television a bright page would burn in. */
+:root.tv {
+  color-scheme: dark; font-size: 20px;
+  --page: #131618; --ink: #eceeec; --soft: #a9b0b2; --faint: #838b8e; --rule: #292e31; --track: #2b3134; --lane: #1a1e20;
+  --claude: #dd7a55; --codex: #22a884; --agy: #5a86f0;
+}
+:root.tv.wide { font-size: 1.5vw; font-size: min(1.5vw, 3.2vh); }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  margin: 0; background: var(--page); color: var(--ink);
+  font: .9375rem/1.45 "Schibsted Grotesk", system-ui, sans-serif;
+}
+h1, h2, p, ul { margin: 0; padding: 0; font: inherit; }
+ul { list-style: none; }
+.claude { --own: var(--claude); }
+.codex { --own: var(--codex); }
+.agy { --own: var(--agy); }
+.logo { fill: var(--own, var(--soft)); flex: none; display: block; }
+.soft { color: var(--soft); }
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.page { max-width: 82.5rem; margin: 0 auto; --side: 2.5rem; padding: 2rem var(--side) 3rem; overflow-wrap: anywhere; }
+h1 { font-weight: 700; font-size: 2.75rem; line-height: 1.08; letter-spacing: -.028em; }
+.brand { display: flex; align-items: center; gap: .5rem; margin-bottom: .625rem; font-size: .9375rem; font-weight: 600; line-height: 1.25rem; }
+.brand img { width: 1.25rem; height: 1.25rem; flex: none; }
+.top { display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem 2rem; }
+.actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+.top .actions { flex: none; margin-top: 4px; }
+.button { min-height: 2.5rem; padding: .5rem .875rem; border: 0; border-radius: .375rem; background: var(--lane); color: var(--ink);
+  font: inherit; font-weight: 600; white-space: nowrap; cursor: pointer; }
+.button:hover { background: var(--track); }
+.button.primary { background: var(--ink); color: var(--page); }
+.button.primary:hover { opacity: .88; }
+.button.quiet { background: none; color: var(--soft); }
+.button.quiet:hover { background: var(--lane); color: var(--ink); }
+.button:disabled, .button[aria-disabled="true"] { opacity: .45; cursor: default; }
+kbd { margin-left: .375rem; font: inherit; font-weight: 400; opacity: .65; }
+@media (hover: none) { kbd { display: none; } }
+.sub { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 1rem; margin-top: .5rem; min-height: 1.5rem; }
+#subline { font-size: 1rem; color: var(--soft); }
+#memory { margin-top: .25rem; font-weight: 500; }
+#live, .checked { font-size: .875rem; font-weight: 400; letter-spacing: 0; color: var(--faint); white-space: nowrap; }
+#live.on::before { content: ""; display: inline-block; width: .375rem; height: .375rem; margin-right: .375rem; border-radius: 50%; background: currentColor; vertical-align: 2px; }
+.checked { margin-left: .625rem; }
+.offline main { opacity: .45; }
+.offline main *, .offline main *::before, .offline main *::after { animation-play-state: paused !important; }
+h2 { font-weight: 650; font-size: 1.1875rem; letter-spacing: -.012em; }
+
+/* map of the agents */
+#agents { display: grid; gap: 1.25rem; margin-top: 1.5rem; }
+.row { position: relative; display: grid; grid-template-columns: 38% minmax(0, 1fr); align-items: center; gap: clamp(3.5rem, 7vw, 6rem); }
+.children { display: grid; grid-template-columns: minmax(0, 1fr); gap: .5rem; }
+.links { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; fill: none; stroke-width: 2; }
+.links path { stroke: var(--own); }
+.links .ended path { opacity: .3; }
+@media (prefers-reduced-motion: no-preference) {
+  .links .working path:first-child { opacity: .48; }
+  .links .working path:last-child { stroke-dasharray: 5 13; animation: flow 1.5s linear infinite; }
+}
+@keyframes flow { to { stroke-dashoffset: -18; } }
+
+.agent, .origin { padding: .875rem 1rem; border-radius: .375rem; background: var(--lane); min-height: 2.5rem; }
+.agent { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 0 .75rem; width: 100%; min-width: 0;
+  border: 0; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.agent:hover .title { text-decoration: underline; text-underline-offset: 3px; }
+.agent.ended { opacity: .6; }
+.agent.failed { opacity: .85; }
+.agent .logo { margin-top: 1px; }
+.agent .title { font-weight: 600; font-size: 1rem; }
+.model { display: block; color: var(--soft); font-size: .875rem; }
+.time { font-variant-numeric: tabular-nums; font-weight: 600; font-size: 1.25rem; letter-spacing: -.02em; line-height: 1.4375rem; text-align: right; white-space: nowrap; }
+.children .agent { padding: .625rem .875rem; column-gap: .625rem; font-size: .875rem; }
+.children .title { font-size: .9375rem; }
+.children .time { font-size: 1.0625rem; }
+.usual { display: block; font-size: .8125rem; font-weight: 400; letter-spacing: 0; line-height: 1.35; color: var(--soft); white-space: normal; }
+.steps { min-width: 0; margin-top: .375rem; grid-column: 2 / -1; }
+.steps span { display: block; position: relative; padding-left: 1rem; color: var(--soft); }
+.steps span::before { content: ""; position: absolute; left: 0; top: .45em; width: .5rem; height: .5rem; border-radius: 2px; background: var(--own); opacity: .3; }
+.steps span:last-child { color: var(--ink); }
+.working .steps span:last-child::before { opacity: 1; animation: beat 1.8s ease-in-out infinite; }
+.agent .steps span, .earlier li, .waiting .title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.earlier { min-width: 0; font-size: .875rem; line-height: 1.7; color: var(--faint); }
+#empty, #waiting { margin-top: 1.5rem; }
+.waiting { display: flex; flex-wrap: wrap; gap: 0 .75rem; margin: 4px -.5rem 0; font-size: .875rem; }
+.waiting li { min-width: 0; }
+.waiting button { display: flex; gap: .5rem; align-items: center; min-height: 2.5rem; max-width: 100%; padding: 0 .5rem; border: 0;
+  border-radius: .375rem; background: none; color: inherit; font: inherit; cursor: pointer; }
+.waiting button:hover .title { text-decoration: underline; text-underline-offset: 3px; }
+.waiting .logo { opacity: .45; }
+.waiting .title { max-width: 32ch; font-weight: 500; }
+.waiting .soft { white-space: nowrap; font-variant-numeric: tabular-nums; }
+
+/* the last hour */
+.hour { margin: 1.75rem 0 2rem; position: relative; overflow: hidden; overflow: clip visible; display: grid; grid-template-columns: 7.25rem minmax(0, 1fr); row-gap: 4px; }
+.who { display: flex; align-items: center; gap: .625rem; font-weight: 600; }
+.lane { position: relative; background: var(--lane); border-radius: .375rem; min-height: 2.5rem; }
+.bar { position: absolute; z-index: 1; height: 1rem; min-width: 4px; border-radius: 4px; background: var(--own); opacity: .5; }
+.bar::before { content: ""; position: absolute; inset: -5px -4px; }
+.bar.live { opacity: 1; min-width: .625rem; border-radius: 4px 0 0 4px; }
+.bar.live::after { content: ""; position: absolute; right: 0; top: 0; bottom: 0; width: 3px; background: var(--ink); animation: beat 1.8s ease-in-out infinite; }
+.bar.related { opacity: 1; }
+.bar.dim { opacity: .2; }
+.bar:hover, .bar:focus-visible { opacity: 1; outline: 2px solid var(--ink); outline-offset: 1px; z-index: 2; }
+@keyframes beat { 50% { opacity: .35; } }
+.axis { grid-column: 2; position: relative; height: 1.375rem; font-size: .8125rem; color: var(--faint); }
+.axis span { position: absolute; top: 4px; transform: translateX(-50%); white-space: nowrap; }
+.axis span::before { content: ""; position: absolute; left: 50%; bottom: calc(100% + 4px); width: 1px; height: var(--tall); background: var(--page); }
+.axis .edge { left: auto; right: 0; transform: none; color: var(--ink); font-weight: 600; }
+.axis .edge::before { display: none; }
+#tip { position: fixed; z-index: 9; max-width: min(18.75rem, 100vw - 1rem); overflow-wrap: anywhere; padding: .5625rem .75rem; border-radius: .375rem; background: var(--ink); color: var(--page); pointer-events: none; font-size: .875rem; }
+#tip b { display: block; font-weight: 650; }
+
+/* usage */
+.usage { border-top: 1px solid var(--rule); padding-top: 1.125rem; }
+#usage { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1.75rem; margin-top: 1rem; }
+.account .who { font-size: 1rem; }
+.pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin-top: .75rem; }
+.left { font-weight: 700; font-size: 2.25rem; line-height: 1; letter-spacing: -.035em; }
+.left small { font-size: 1.125rem; letter-spacing: 0; margin-left: 1px; font-weight: 600; }
+.meter { height: .375rem; margin: .5625rem 0 .4375rem; border-radius: 3px; background: var(--track); overflow: hidden; }
+.meter i { display: block; height: 100%; border-radius: 3px; background: var(--own); transition: width .8s cubic-bezier(.2, .8, .3, 1); }
+.pair .label { font-weight: 600; font-size: .875rem; }
+.pair .soft { font-size: .8125rem; }
+.also { margin-top: .875rem; color: var(--soft); font-size: .875rem; }
+.also b { color: var(--ink); font-weight: 600; }
+
+/* panels */
+.panel { width: min(30rem, 100vw); max-width: none; height: 100vh; height: 100dvh; max-height: none; margin: 0 0 0 auto; padding: 0; border: 0;
+  border-left: 1px solid var(--rule); background: var(--page); color: var(--ink); overflow-wrap: anywhere; overscroll-behavior: contain;
+  scroll-padding: 5rem 0; }  /* what gets the focus must not hide under the title or the message */
+.panel[open] { animation: arrive .16s ease-out; }
+@keyframes arrive { from { opacity: 0; transform: translateX(.75rem); } }
+.panel::backdrop { background: rgb(0 0 0 / .28); }
+.bar-top { position: sticky; top: 0; z-index: 1; display: flex; gap: .625rem; align-items: flex-start; padding: 1.25rem .625rem .75rem 1.5rem; background: var(--page); }
+.bar-top h2 { flex: 1; min-width: 0; padding-top: .4375rem; line-height: 1.35; }
+.bar-top .logo { margin-top: .625rem; }
+.inside, #rule-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.5rem; }
+.inside { padding: 4px 1.5rem 1.5rem; }
+.inside h3 { margin: 0 0 .375rem; font: inherit; font-weight: 650; }
+.lost { display: none; margin: 0 1.5rem 1rem; font-weight: 600; }
+.offline .lost { display: block; }
+.said { position: sticky; bottom: 0; padding: .75rem 1.5rem 1.25rem; background: var(--page); font-weight: 600; }
+.said:empty { padding: 0; }
+.field { display: grid; grid-template-columns: minmax(0, 1fr); gap: .375rem; }
+.field label { font-weight: 650; }
+.field small { font-size: .8125rem; color: var(--soft); min-height: 1.45em; }
+.field select, .field input, .field textarea { width: 100%; min-height: 2.75rem; margin: 0; padding: .625rem .75rem; border: 1px solid var(--faint); border-radius: .375rem;
+  background: var(--page); color: var(--ink); font: inherit; font-size: 1rem; }
+.field textarea { min-height: 10.5rem; resize: vertical; }
+.field :focus-visible { outline-offset: 0; }
+.inline { display: flex; gap: .5rem; }
+.inline .button { flex: none; }
+.facts { display: grid; grid-template-columns: 4.5rem minmax(0, 1fr); gap: .375rem .75rem; margin: 0; }
+.facts dt { color: var(--soft); }
+.facts dd { margin: 0; }
+#agent-clock { font-variant-numeric: tabular-nums; }
+.facts small { display: block; font-size: .8125rem; color: var(--soft); }
+.confirm { padding: .875rem 1rem 1rem; border-radius: .375rem; background: var(--lane); }
+.confirm .actions { margin-top: .75rem; }
+.confirm .button:not(.primary) { background: var(--track); }
+.inside .steps { margin: 0; }
+.inside .steps span + span { margin-top: .375rem; }
+.report { margin: 0; padding: .875rem 1rem; border-radius: .375rem; background: var(--lane); font: inherit; white-space: pre-wrap; }
+.list li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px .75rem; align-items: start; padding: .375rem 0; border-top: 1px solid var(--rule); }
+.list .text { padding: .5625rem 0; }
+.list .text small { display: block; margin-top: 2px; font-size: .8125rem; color: var(--soft); }
+.list .button { min-width: 5.25rem; margin-right: -.875rem; text-align: right; }
+.list .removed .text { color: var(--faint); }
+
+.check { display: flex; align-items: center; gap: .75rem; min-height: 2.75rem; cursor: pointer; }
+.check input { flex: none; width: 1.25rem; height: 1.25rem; margin: 0; accent-color: var(--ink); cursor: inherit; }
+#calls-note { margin-top: .375rem; }
+
+/* sharing */
+.switch { display: flex; align-items: center; justify-content: space-between; gap: 1rem; width: 100%; min-height: 3.25rem; padding: .5rem 1rem; border: 0;
+  border-radius: .375rem; background: var(--lane); color: inherit; font: inherit; font-weight: 650; text-align: left; cursor: pointer; }
+.switch:disabled, .switch[aria-disabled="true"] { opacity: .45; cursor: default; }
+.switch i { flex: none; width: 2.75rem; height: 1.5rem; padding: 3px; border-radius: .75rem; background: var(--faint); }
+.switch i::before { content: ""; display: block; width: calc(1.5rem - 6px); height: calc(1.5rem - 6px); border-radius: 50%; background: var(--page); transition: transform .15s; }
+.switch[aria-checked="true"] i { background: var(--ink); }
+.switch[aria-checked="true"] i::before { transform: translateX(1.25rem); }
+.address { font-size: 1.5rem; line-height: 1.3; font-weight: 700; letter-spacing: -.01em; user-select: all; }
+.code { font-size: 1.75rem; line-height: 1.2; font-weight: 700; letter-spacing: .04em; font-variant-numeric: tabular-nums; }
+.switch + .soft, .actions + .soft, .address + .soft { margin-top: .5rem; }
+.asking { padding: .875rem 1rem 1rem; border-radius: .375rem; background: var(--lane); }
+.asking + .asking { margin-top: .5rem; }
+.asking .actions { margin-top: .625rem; }
+.asking .button:not(.primary) { background: var(--track); }
+
+/* view only */
+.view .hub, body:not(.view) .viewer { display: none; }
+.viewer { align-self: center; margin-right: .5rem; color: var(--soft); }
+#clock { display: none; }
+.idle, .idle * { cursor: none !important; }
+#more { margin-top: .75rem; min-width: 10rem; }
+
+/* wide screens: usage beside the map */
+.wide .page { max-width: 130rem; }
+.wide main { display: grid; grid-template-columns: minmax(0, 1fr) 20rem; gap: 0 3.5rem; align-items: start; }
+.wide .usage { margin-top: 1.5rem; padding-top: 0; border-top: 0; }
+.wide #usage { grid-template-columns: minmax(0, 1fr); }
+
+/* television: the first screen holds the headline, the agents and the usage */
+.tv .button, .tv .waiting button { min-height: 64px; min-height: max(64px, 3.4rem); }
+.tv .button:hover, .tv .agent:hover, .tv .waiting button:hover, .tv :focus-visible { outline: .2rem solid var(--ink); outline-offset: .15rem; }
+.tv .agent:hover .title { text-decoration: none; }
+.tv.wide .page { position: relative; max-width: none; padding: 4vh 4vw; }
+.tv.wide h1 { font-size: 2.4rem; white-space: nowrap; }
+.tv.wide .top { align-items: center; gap: 1rem; }
+.tv.wide .top kbd { display: none; }
+/* The name and the line below it stand beside the headline, which saves a row. */
+.tv.wide .top > div:first-child { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 0 1rem; min-width: 0; }
+.tv.wide h1 { grid-area: 1 / 1 / 3 / 2; }
+.tv.wide .brand { grid-area: 1 / 2; margin: 0; }
+.tv.wide .sub { grid-area: 2 / 2; flex-wrap: nowrap; gap: .6rem; min-width: 0; margin: 0; }
+.tv.wide #memory { grid-area: 3 / 1 / 4 / 3; margin: .2rem 0 0; }
+.tv.wide #subline { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.tv.wide main { grid-template-columns: minmax(0, 1fr) 17.5rem; gap: 0 2rem; }
+.tv.wide #agents { gap: .75rem; margin-top: .9rem; }
+.tv.wide .row { grid-template-columns: 38% minmax(0, 1fr); gap: 2.5rem; }
+.tv.wide .alone { grid-template-columns: minmax(0, 1fr); }
+.tv.wide .children { gap: .5rem; }
+.tv.wide .agent { min-height: 64px; min-height: max(64px, 4.5rem); padding: .5rem .9rem; align-content: center; }
+.tv.wide .agent .title { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.tv.wide .children .title { display: block; font-size: 1.05rem; white-space: nowrap; text-overflow: ellipsis; }
+.tv.wide .time { font-size: 1.05rem; line-height: 1.4; }
+.tv.wide .agent .steps { margin-top: .1rem; font-size: .95rem; }
+.tv.wide .agent .model, .tv.wide .usual, .tv.wide .earlier, .tv.wide .extra { display: none; }
+.tv.wide #more { margin-bottom: 20vh; }  /* what follows starts below the screen */
+.tv.wide .usage { margin-top: .9rem; }
+.tv.wide #usage { gap: .9rem; margin-top: .6rem; }
+.tv.wide .pair { margin-top: .4rem; }
+.tv.wide .left { font-size: 1.6rem; }
+.tv.wide .left small { font-size: 1rem; }
+.tv.wide .meter { margin: .3rem 0 .25rem; }
+.tv.wide .pair .label, .tv.wide .pair .soft { font-size: .875rem; line-height: 1.25; }
+.tv.wide .pair .soft { white-space: nowrap; }
+.tv.wide .top .actions, .tv.wide .viewer { margin: 0; }
+.tv.wide .viewer { font-size: .875rem; line-height: 1.2; text-align: right; }
+.tv.wide #clock { display: block; font-size: 1.6rem; line-height: 1.1; font-weight: 600; letter-spacing: -.01em; font-variant-numeric: tabular-nums; white-space: nowrap; }
+#clock span { font-variant-numeric: normal; }  /* the colon would get the width of a digit */
+/* Keeps room for the longest time in the format of this device, so that nothing moves at 10:00. */
+#clock::before, #clock::after { display: block; height: 0; overflow: hidden; visibility: hidden; }
+#clock::before { content: attr(data-morning); }
+#clock::after { content: attr(data-evening); }
+
+@media (max-height: 500px) {
+  .page { padding-top: 1.25rem; }
+  h1 { font-size: 2rem; }
+}
+@media (pointer: coarse) {
+  .button, .waiting button { min-height: 44px; }
+}
+@media (max-width: 899.98px) {
+  .row { grid-template-columns: minmax(0, 1fr); gap: .75rem; }
+  .children, .earlier { margin-left: 1.75rem; }
+}
+@media (max-width: 759.98px) {
+  #usage { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 640px) {
+  .page { --side: 1.125rem; padding: 1.5rem var(--side) 2.75rem; }
+  .top { flex-direction: column; }
+  .top .actions { margin-top: 0; }
+  .panel { width: 100vw; border: 0; }
+  .tv .hour { grid-template-columns: 2.5rem minmax(0, 1fr); }
+  .bar-top { padding: .75rem 4px .75rem 1.125rem; }
+  .inside { padding: 4px 1.125rem 1.5rem; }
+  .lost { margin: 0 1.125rem 1rem; }
+  .said { padding-inline: 1.125rem; }
+  h1 { font-size: 2.125rem; }
+  .hour { grid-template-columns: 2rem minmax(0, 1fr); margin: 1.5rem 0 2.25rem; }
+  .hour .who span { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  .axis .odd { visibility: hidden; }
+  .agent, .children .agent { column-gap: .5rem; padding: .75rem; }
+  .steps { grid-column: 1 / -1; }
+  .time { font-size: 1.0625rem; }
+}
+/* Phones with a notch, also lying on their side. */
+@supports (padding: max(1px, env(safe-area-inset-left))) {
+  :root:not(.wide) .page { padding-left: max(var(--side), env(safe-area-inset-left)); padding-right: max(var(--side), env(safe-area-inset-right)); padding-bottom: max(2.75rem, env(safe-area-inset-bottom)); }
+  .panel { padding-top: env(safe-area-inset-top); padding-right: env(safe-area-inset-right); padding-bottom: env(safe-area-inset-bottom); }
+}
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="claude" viewBox="0 0 24 24"><path d="m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z"/></symbol>
+  <symbol id="codex" viewBox="0 0 24 24"><path d="M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z"/></symbol>
+  <symbol id="agy" viewBox="0 0 24 24"><path d="M11.04 19.32Q12 21.51 12 24q0-2.49.93-4.68.96-2.19 2.58-3.81t3.81-2.55Q21.51 12 24 12q-2.49 0-4.68-.93a12.3 12.3 0 0 1-3.81-2.58 12.3 12.3 0 0 1-2.58-3.81Q12 2.49 12 0q0 2.49-.96 4.68-.93 2.19-2.55 3.81a12.3 12.3 0 0 1-3.81 2.58Q2.49 12 0 12q2.49 0 4.68.96 2.19.93 3.81 2.55t2.55 3.81"/></symbol>
+</svg>
+<div class="page">
+  <header class="top">
+    <div>
+      <p class="brand"><img src="/dispo.svg" width="20" height="20" alt="">Dispo</p>
+      <h1 id="headline">Loading</h1>
+      <div class="sub"><p id="subline" role="status"></p><p id="live"></p></div>
+      <p id="memory" role="status" hidden></p>
+    </div>
+    <div class="actions main">
+      <span class="viewer"><time id="clock"></time>View only</span>
+      <button type="button" class="button hub act" id="open-share" aria-haspopup="dialog">Share</button>
+      <button type="button" class="button hub act" id="open-rules" aria-haspopup="dialog">Rules</button>
+      <button type="button" class="button hub primary act" id="open-task" aria-haspopup="dialog" aria-keyshortcuts="n">New task<kbd aria-hidden="true">N</kbd></button>
+    </div>
+  </header>
+  <main>
+    <div class="work">
+    <div id="agents" hidden></div>
+    <button type="button" class="button" id="more" hidden></button>
+    <p id="empty" class="soft" hidden>Start something in Claude Code and it shows up here, along with every model it hands work to.</p>
+    <section id="waiting" hidden>
+      <h2>Waiting for you</h2>
+      <ul class="waiting"></ul>
+    </section>
+    <section class="hour" id="hour" aria-label="Work in the last hour"></section>
+    </div>
+    <section class="usage">
+      <h2>Usage left<span class="checked" hidden></span></h2>
+      <div id="usage"></div>
+    </section>
+  </main>
+</div>
+<div id="tip" hidden></div>
+
+<dialog class="panel" id="task" aria-labelledby="task-title">
+  <div class="bar-top"><h2 id="task-title">New task</h2><button type="button" class="button quiet close">Close</button></div>
+  <p class="lost"></p>
+  <form class="inside" id="task-form" novalidate>
+    <div class="field">
+      <label for="project">Project</label>
+      <select id="project" aria-describedby="project-path"></select>
+      <small id="project-path"></small>
+    </div>
+    <div class="field">
+      <label for="task-text">Task</label>
+      <textarea id="task-text" autofocus aria-describedby="task-hint"></textarea>
+      <small id="task-hint">Opens a new Claude Code window with this as the first message.</small>
+    </div>
+    <div class="actions"><button class="button primary act" id="start" aria-keyshortcuts="Control+Enter">Start<kbd aria-hidden="true">Ctrl+Enter</kbd></button></div>
+  </form>
+  <p class="said" role="status"></p>
+</dialog>
+
+<dialog class="panel" id="agent" aria-labelledby="agent-title">
+  <div class="bar-top"><h2 id="agent-title"></h2><button type="button" class="button quiet close">Close</button></div>
+  <p class="lost"></p>
+  <div class="inside">
+    <dl class="facts">
+      <dt>Project</dt><dd><span id="agent-project"></span><small id="agent-path"></small></dd>
+      <dt>Model</dt><dd id="agent-model"></dd>
+      <dt>Time</dt><dd><span id="agent-state"></span><span id="agent-clock"></span><small class="usual"></small></dd>
+    </dl>
+    <p id="agent-reason"></p>
+    <div class="actions">
+      <button type="button" class="button act" id="open-folder">Open folder</button>
+      <button type="button" class="button act" id="stop">Stop</button>
+    </div>
+    <div class="confirm" id="confirm" role="group" aria-labelledby="confirm-text">
+      <p id="confirm-text">Stop it? Half-finished edits stay in the project.</p>
+      <div class="actions">
+        <button type="button" class="button primary act" id="stop-now">Stop</button>
+        <button type="button" class="button" id="keep-going">Keep going</button>
+      </div>
+    </div>
+    <section id="agent-report"><h3>Report</h3><pre class="report"></pre><p class="soft"></p></section>
+    <section id="agent-steps"><h3>Last steps</h3><div class="steps"></div></section>
+  </div>
+  <p class="said" role="status"></p>
+</dialog>
+
+<dialog class="panel" id="rules" aria-labelledby="rules-title">
+  <div class="bar-top"><h2 id="rules-title">Rules</h2><button type="button" class="button quiet close">Close</button></div>
+  <p class="lost"></p>
+  <div class="inside">
+    <form class="field" id="rule-form" novalidate>
+      <label for="rule-text">Add a rule for every project</label>
+      <div class="inline"><input id="rule-text" autocomplete="off"><button class="button primary act">Add</button></div>
+      <small>Every agent gets these rules. New ones are learned from your messages once a day.</small>
+    </form>
+    <div id="rule-list"></div>
+    <section id="calls" role="group" aria-labelledby="calls-title" aria-describedby="calls-note" hidden>
+      <h3 id="calls-title">Call me when</h3>
+      <label class="check"><input type="checkbox" class="act" value="memory">Memory runs low</label>
+      <label class="check"><input type="checkbox" class="act" value="question">A decision is needed</label>
+      <label class="check"><input type="checkbox" class="act" value="finished">A big task is done</label>
+      <p id="calls-note" class="soft">Calls only come when you have been away from the PC for 5 minutes. Otherwise Claude asks in the chat. A call you ask for always rings.</p>
+    </section>
+    <section><h3>Noticed problems</h3><ul class="list" id="problems"></ul><p class="soft" id="no-problems">Nothing so far. When you complain about how the agents work, it is noted here.</p></section>
+  </div>
+  <p class="said" role="status"></p>
+</dialog>
+
+<dialog class="panel" id="share" aria-labelledby="share-title">
+  <div class="bar-top"><h2 id="share-title">Share</h2><button type="button" class="button quiet close">Close</button></div>
+  <p class="lost"></p>
+  <div class="inside">
+    <div>
+      <button type="button" role="switch" class="switch act" id="share-on" aria-checked="false" aria-describedby="share-note">Show on my network<i></i></button>
+      <p id="share-note" class="soft">Others can watch, but not control anything.</p>
+    </div>
+    <div id="share-problem" hidden><p></p><button type="button" class="button primary act" id="share-here">Share here too</button></div>
+    <section id="share-asking" hidden><h3>Waiting to be allowed</h3><div></div></section>
+    <section id="share-open" hidden>
+      <h3>On the other device, open</h3>
+      <p class="address"></p>
+      <p class="soft">It shows a code. Compare it here, then allow the device.</p>
+    </section>
+    <section id="share-link" hidden>
+      <h3>Or send a link that needs no code</h3>
+      <div class="actions"><button type="button" class="button act" id="copy-link">Copy link</button><button type="button" class="button act" id="new-link">New link</button></div>
+      <p class="soft">A new link stops the old one, and every device that used it.</p>
+    </section>
+    <section id="share-devices" hidden><h3>Allowed devices</h3><p class="soft">If you remove a device that used the link, the old link stops working.</p><ul class="list"></ul></section>
+    <p id="share-awake" class="soft" hidden>Keeping this PC awake for the TV.</p>
+  </div>
+  <p class="said" role="status"></p>
+</dialog>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const TOKEN = document.querySelector('meta[name="token"]').content;
+const HOUR = 3600, LANES = { claude: "Claude", codex: "GPT", agy: "Gemini" };
+const VIEW = !TOKEN;  // the page other devices get, which has no actions
+const last = list => list[list.length - 1];
+let offset = 0, timer, runs = [], chats = new Map(), busy = false, failed = 0, lostAt = 0, fresh = false, page, lastOk = 0, frozen = null, usageAt = 0;
+// While disconnected, every clock stays at the last update.
+const now = () => frozen ?? Date.now() / 1000 + offset;
+
+// Everything shown comes from prompts and tool output, so it only ever goes in as text.
+function el(tag, cls, ...children) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  node.append(...children.filter(c => c !== null && c !== undefined));
+  return node;
+}
+
+function logo(maker, size) {
+  if (!LANES[maker]) return el("span");
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg"), use = document.createElementNS(svg.namespaceURI, "use");
+  svg.setAttribute("class", "logo " + maker);
+  svg.setAttribute("width", size / 16 + "rem");
+  svg.setAttribute("height", size / 16 + "rem");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", LANES[maker]);
+  use.setAttribute("href", "#" + maker);
+  svg.append(use);
+  return svg;
+}
+
+// Keeps the elements that are still needed, so focus, open rows and animations survive an update.
+function sync(parent, items, key, create, update) {
+  const old = new Map([...parent.children].map(n => [n.dataset.key, n]));
+  items.forEach((item, i) => {
+    const k = String(key(item, i)), node = old.get(k) || create(item);
+    old.delete(k);
+    node.dataset.key = k;
+    if (parent.children[i] !== node) parent.insertBefore(node, parent.children[i] || null);
+    update?.(node, item);
+  });
+  old.forEach(n => n.remove());
+}
+
+function setText(node, text) { if (node.textContent !== text) node.textContent = text; }
+
+function modelName(id, engine) {
+  if (!id) return LANES[engine] || engine;
+  const effort = id.match(/-(low|medium|high|xhigh|max)$/);
+  let words = id.replace(/\[.*$/, "").replace(/-\d{8}$/, "").replace(/-(low|medium|high|xhigh|max)$/, "");
+  words = words.replace(/(\d)-(\d)/g, "$1.$2").split("-").filter(Boolean).map(w => w[0].toUpperCase() + w.slice(1)).join(" ");
+  return words.replace(/^Gpt /, "GPT-") + (effort ? ", " + effort[1] : "");
+}
+
+const TASKS = {
+  architecture_or_multifile: "Larger change", fast_boilerplate_or_small_edit: "Small edit",
+  windows_or_test_and_debug: "Tests and debugging", code_review_second_opinion: "Code review", audio_listening: "Listening to audio",
+  browser_or_apps: "Browser and apps",
+};
+
+function length(seconds) {
+  const s = Math.max(0, Math.round(seconds));
+  if (s < 60) return s + "s";
+  if (s < 3600) return Math.floor(s / 60) + "m " + String(s % 60).padStart(2, "0") + "s";
+  if (s < 86400) return Math.floor(s / 3600) + "h " + Math.floor(s % 3600 / 60) + "m";
+  return Math.floor(s / 86400) + "d " + Math.floor(s % 86400 / 3600) + "h";
+}
+
+function ago(at) {
+  const s = now() - at;
+  if (s < 60) return "just now";
+  if (s < 3600) return Math.floor(s / 60) + " min ago";
+  if (s < 86400) return Math.floor(s / 3600) + " h ago";
+  return new Date(at * 1000).toLocaleDateString([], { day: "numeric", month: "short" });
+}
+
+function joined(names) {
+  const shown = names.length > 3 ? [...names.slice(0, 2), names.length - 2 + " other projects"] : names;
+  return shown.length > 1 ? shown.slice(0, -1).join(", ") + " and " + last(shown) : shown[0] || "";
+}
+
+const minutes = s => s < 3600 ? Math.max(1, Math.round(s / 60)) + " min" : Math.floor(s / 3600) + " h " + Math.round(s % 3600 / 60) + " min";
+
+const clockTime = at => new Date(at * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+
+function cwdKey(path) {
+  return /^[a-z]:/i.test(path) ? path.replace(/\\/g, "/").toLowerCase() : path;
+}
+
+function folder(path) {
+  return last(path.split(/[\\/]/).filter(Boolean)) || "Unknown folder";
+}
+
+/* ---- desktop or television ---- */
+
+let unit = 1;  // how much larger than on a desktop everything is drawn
+
+// Only by its name, never by the size of the window. Fire TV calls itself "AFT..." or uses Silk without touch.
+const TV = /\b(AFT[A-Z]|SMART-TV|SmartTV|Web0S)/.test(navigator.userAgent) || /\bSilk\//.test(navigator.userAgent) && !navigator.maxTouchPoints;
+
+function layout() {
+  const root = document.documentElement;
+  root.classList.toggle("tv", TV);
+  root.classList.toggle("wide", innerWidth >= (TV ? 900 : 1600));
+  unit = parseFloat(getComputedStyle(root).fontSize) / 16;
+}
+
+/* ---- the last hour ---- */
+
+function drawLanes() {
+  $("hour").append(...Object.entries(LANES).flatMap(([engine, name]) => {
+    const lane = el("div", "lane " + engine);
+    lane.id = "lane-" + engine;
+    return [el("div", "who", logo(engine, 20), el("span", "", name)), lane];
+  }), el("div", "axis"));
+}
+
+function startedBy(run) {
+  const parent = chats.get(run.parent);
+  return parent ? "Started by " + parent.title : "";
+}
+
+function showTip(bar, run) {
+  const tip = $("tip"), box = bar.getBoundingClientRect(), where = run.cwd ? folder(run.cwd) : "", by = startedBy(run);
+  tip.replaceChildren(el("b", "", length((run.end || now()) - run.start)), el("div", "", run.title),
+    el("div", "", [where, clockTime(run.start) + (run.end ? "" : ", still working")].filter(Boolean).join(", ")));
+  if (by) tip.append(el("div", "", by));
+  tip.hidden = false;
+  tip.style.left = Math.max(8, Math.min(box.left, innerWidth - tip.offsetWidth - 8)) + "px";
+  tip.style.top = (box.top >= tip.offsetHeight + 10 ? box.top - tip.offsetHeight - 10 : box.bottom + 10) + "px";
+}
+
+function highlightRuns() {
+  const node = document.querySelector(".agent:hover") || document.querySelector(".agent:focus-visible");
+  const agent = node?.agent;
+  for (const bar of document.querySelectorAll(".bar")) {
+    const run = bar.run;
+    const related = agent && (run.id === agent.id || agent.kind === "session" &&
+      (run.id.startsWith(agent.id + "-") || run.parent === agent.id || agent.children.some(c => c.id === run.id)));
+    bar.classList.toggle("related", !!related);
+    bar.classList.toggle("dim", !!agent && !related);
+  }
+}
+
+function placeRuns() {
+  const end = now(), start = end - HOUR;
+  for (const engine of Object.keys(LANES)) {
+    const rows = [], lane = $("lane-" + engine);
+    const mine = runs.filter(r => r.engine === engine && (r.end || end) > start).sort((a, b) => a.start - b.start);
+    for (const r of mine) {
+      r.row = rows.findIndex(free => free <= r.start);
+      if (r.row < 0) r.row = rows.length;
+      rows[r.row] = (r.end || end) + 8;
+    }
+    const step = 20 * unit, height = Math.max(40 * unit, 20 * unit + rows.length * step);
+    lane.style.height = height + "px";
+    const top = (height - rows.length * step + 4 * unit) / 2;
+    sync(lane, mine, r => r.id, () => {
+      const bar = el("div", "bar");
+      bar.tabIndex = 0;
+      bar.onpointerenter = bar.onfocus = () => showTip(bar, bar.run);
+      bar.onpointerleave = bar.onblur = () => { $("tip").hidden = true; };
+      return bar;
+    }, (bar, r) => {
+      const from = Math.max(r.start, start);
+      bar.run = r;
+      bar.classList.toggle("live", !r.end);
+      bar.style.left = `min(${(from - start) / HOUR * 100}%, 100% - ${r.end ? 4 : 10}px)`;
+      bar.style.width = ((r.end || end) - from) / HOUR * 100 + "%";
+      bar.style.top = top + r.row * step + "px";
+      bar.setAttribute("role", "img");
+      bar.setAttribute("aria-label", [LANES[engine], r.title, length((r.end || end) - r.start), startedBy(r)].filter(Boolean).join(", "));
+    });
+  }
+  highlightRuns();
+  const axis = document.querySelector(".axis"), marks = [];
+  for (let at = Math.ceil(start / 600) * 600; at < end; at += 600) marks.push(at);
+  axis.style.setProperty("--tall", axis.offsetTop - $("lane-claude").offsetTop - 4 + "px");
+  sync(axis, [...marks, 0], at => at, at => el("span", at ? at / 600 % 2 ? "odd" : "" : "edge", at ? clockTime(at) : "Now"), (mark, at) => {
+    if (!at) return;
+    const place = (at - start) / HOUR;
+    mark.style.left = place * 100 + "%";
+    const room = Math.min(place * axis.offsetWidth + 20 * unit, (1 - place) * axis.offsetWidth - 40 * unit);
+    mark.style.color = room < 34 * unit ? "transparent" : "";  // would run into "Now" or off the edge
+  });
+}
+
+/* ---- agents ---- */
+
+function newAgent(a) {
+  const button = el("button", "agent " + a.engine, logo(a.engine, a.kind === "session" ? 22 : 18),
+    el("span", "", el("span", "title"), el("span", "model")), el("span", "time", el("span"), el("small", "usual")), el("span", "steps"));
+  button.type = "button";
+  button.setAttribute("aria-haspopup", "dialog");
+  button.onclick = () => openAgent(button.agent);
+  button.onpointerenter = button.onpointerleave = button.onfocus = button.onblur = highlightRuns;
+  return button;
+}
+
+const hasEnded = a => a.state === "done" || a.state === "failed";
+
+function endText(a, detailed) {
+  if (a.state === "done") return "Done in " + length(a.duration);
+  if (a.status === "stopped") return "Stopped after " + length(a.duration);
+  let until = "";
+  if (a.until) {
+    const at = new Date(a.until * 1000), today = at.toDateString() === new Date().toDateString();
+    until = " until " + (today ? "" : at.toLocaleDateString([], { weekday: "long" }) + " ") + clockTime(a.until);
+  }
+  if (detailed) return "Failed after " + length(a.duration) + (a.failure ? ": " + a.failure + until : "");
+  return "Failed: " + (a.failure || a.reason || "something went wrong") + until;
+}
+
+function showSteps(button) {
+  const a = button.agent, list = button.querySelector(".steps");
+  const text = hasEnded(a) ? endText(a) : a.waitingFor ? "Waiting for " + a.waitingFor : last(a.steps) || "Starting";
+  sync(list, [text], (_, i) => i, () => el("span"), setText);
+}
+
+function updateAgent(button, a, parent) {
+  button.agent = a;
+  button.classList.toggle("working", a.state === "working");
+  button.classList.toggle("ended", hasEnded(a));
+  button.classList.toggle("failed", a.state === "failed" && a.status !== "stopped");
+  setText(button.querySelector(".title"), a.title);
+  const model = modelName(a.model, a.engine);
+  setText(button.querySelector(".model"), a.kind === "subagent" ? "Subagent, " + model
+    : parent && cwdKey(parent.cwd) === cwdKey(a.cwd) ? model : folder(a.cwd) + ", " + model);
+  const [clock, usual] = button.querySelector(".time").children;
+  if (a.state === "working" || a.state === "waiting") clock.dataset.since = a.since;
+  else {
+    delete clock.dataset.since;
+    setText(clock, "");
+  }
+  usual.hidden = !(a.usual && a.state === "working");
+  if (usual.hidden) delete usual.dataset.usual;
+  else Object.assign(usual.dataset, { usual: a.usual, from: a.since });
+  showSteps(button);
+}
+
+// Measure in the row's coordinate system, including fractional pixels after wrapping.
+function drawLinks(row) {
+  if (!row.isConnected) return row.observer.disconnect();
+  const [origin, stack, links] = row.children;
+  const box = row.getBoundingClientRect(), from = origin.getBoundingClientRect();
+  const narrow = matchMedia("(max-width: 899.98px)").matches;
+  const x = narrow ? 14 * unit : from.right - box.left;
+  const y = narrow ? from.bottom - box.top : from.top + from.height / 2 - box.top;
+  [...stack.children].forEach((child, i) => {
+    const to = child.getBoundingClientRect();
+    const end = to.left - box.left, mid = to.top + to.height / 2 - box.top;
+    // Give longer branches an earlier turn so their vertical strokes stay distinct.
+    const distance = Math.abs(mid - y) / box.height;
+    const bend = narrow ? x : x + (end - x) * (.7 - .8 * distance);
+    const radius = Math.min(10 * unit, Math.abs(mid - y) / 2), dy = Math.sign(mid - y) * radius;
+    let d = `M${x} ${y}`;
+    if (!narrow) d += ` H${bend - radius} Q${bend} ${y} ${bend} ${y + dy}`;
+    d += ` V${mid - dy} Q${bend} ${mid} ${bend + radius} ${mid} H${end}`;
+    for (const path of links.children[i].children) path.setAttribute("d", d);
+  });
+}
+
+function newRow(group) {
+  const origin = group.chat ? newAgent(group.chat) : el("div", "origin soft", group.label);
+  const stack = el("div", "children"), links = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  links.setAttribute("class", "links");
+  links.setAttribute("aria-hidden", true);
+  const row = el("div", "row", origin, stack, links, el("ul", "earlier"));
+  row.observer = new ResizeObserver(() => drawLinks(row));
+  return row;
+}
+
+function updateRow(row, { chat, children }) {
+  const [origin, stack, links, earlier] = row.children;
+  if (chat) updateAgent(origin, chat);
+  stack.hidden = !children.length;
+  row.classList.toggle("alone", !children.length);
+  // Reordering same-size nodes moves the endpoints without triggering a resize.
+  const changed = children.length !== stack.childElementCount || children.some((a, i) => stack.children[i].dataset.key !== a.id);
+  sync(stack, children, a => a.id, newAgent, (button, a) => updateAgent(button, a, chat));
+  if (changed) {
+    row.observer.disconnect();
+    row.observer.observe(origin);
+    for (const child of stack.children) row.observer.observe(child);
+  }
+  sync(links, children, a => a.id, () => {
+    const group = document.createElementNS(links.namespaceURI, "g");
+    group.append(document.createElementNS(links.namespaceURI, "path"), document.createElementNS(links.namespaceURI, "path"));
+    return group;
+  }, (group, a) => group.setAttribute("class", a.engine + (a.state === "working" ? " working" : a.state === "waiting" ? "" : " ended")));
+  const previous = children.length ? [] : chat.steps.slice(-4, -1);
+  earlier.hidden = !previous.length;
+  sync(earlier, previous, (_, i) => i, () => el("li"), setText);
+}
+
+/* A television shows one screen of agents at a time, the working ones first, and a button for the rest. */
+
+let screen = 0;
+
+function inScreens(rows, room) {
+  const card = Math.max(4.5, 4 / unit) + .5, chat = Math.max(6, card), screens = [[]];
+  let left = room;
+  for (const row of rows) {
+    let rest = row.children;
+    do {
+      if (left < chat && last(screens).length) {
+        screens.push([]);
+        left = room;
+      }
+      const fit = Math.max(1, Math.floor((left + .5) / card));
+      last(screens).push({ ...row, children: rest.slice(0, fit) });
+      left -= Math.max(chat, Math.min(fit, rest.length) * card) + .75;
+      rest = rest.slice(fit);
+    } while (rest.length);
+  }
+  return screens;
+}
+
+function oneScreen(rows) {
+  const root = document.documentElement.classList, more = $("more");
+  if (!TV || !root.contains("wide")) {
+    more.hidden = true;
+    return rows;
+  }
+  const active = row => row.chat?.state === "working" || row.children.some(a => a.state === "working");
+  rows = [...rows].sort((a, b) => active(b) - active(a));
+  const top = document.querySelector(".top").offsetTop + document.querySelector(".top").offsetHeight;
+  const room = (innerHeight * .96 - top) / (16 * unit) - .9;
+  let screens = inScreens(rows, room);
+  // What has ended makes room for what is still going on.
+  for (let i = rows.length - 1; i >= 0 && screens.length > 1; i--) {
+    const kept = [...rows[i].children];
+    while (kept.length && hasEnded(last(kept)) && screens.length > 1) {
+      kept.pop();
+      rows[i] = { ...rows[i], children: kept.slice() };
+      screens = inScreens(rows, room);
+    }
+  }
+  rows = rows.filter(row => row.chat || row.children.length);
+  if (screens.length > 1) screens = inScreens(rows, room - Math.max(3.4, 4 / unit) - .75);
+  screen = Math.min(screen, screens.length - 1);
+  const later = [].concat(...screens.slice(screen + 1).map(rows => rows.map(row => row.children.length || 1))).reduce((sum, n) => sum + n, 0);
+  more.hidden = screens.length < 2;
+  setText(more, later ? later + " more" : "Back to the first");
+  return screens[screen];
+}
+
+$("more").onclick = () => {
+  screen = $("more").textContent === "Back to the first" ? 0 : screen + 1;
+  redraw();
+};
+
+function showAgents(agents, past) {
+  chats = new Map(agents.filter(a => a.kind === "session").map(a => [a.id, { ...a, children: [] }]));
+  const closed = [], terminal = [];
+  for (const a of [...agents].sort((a, b) => hasEnded(a) - hasEnded(b))) {  // the working ones first
+    if (a.kind === "session") continue;
+    if (a.parent == null) terminal.push(a);
+    else (chats.get(a.parent)?.children || closed).push(a);
+  }
+
+  const rows = [], waiting = [];
+  for (const chat of chats.values()) {
+    const active = chat.children.filter(a => a.state === "working");
+    if (chat.state === "waiting") {
+      if (!chat.children.length) {
+        waiting.push(chat);
+        continue;
+      }
+      if (active.length) chat.waitingFor = joined([...new Set(active.map(a => LANES[a.engine]))]);
+    }
+    rows.push({ chat, children: chat.children });
+  }
+  rows.sort((a, b) => a.chat.since - b.chat.since);
+  if (closed.length) rows.push({ label: "Chat already closed", children: closed });
+  if (terminal.length) rows.push({ label: "Started from a terminal", children: terminal });
+  $("empty").hidden = !!agents.length;
+  $("agents").hidden = !rows.length;
+  sync($("agents"), oneScreen(rows), row => row.chat ? "chat:" + row.chat.id : row.label, newRow, updateRow);
+
+  $("waiting").hidden = !waiting.length;
+  sync(document.querySelector(".waiting"), waiting, a => a.id,
+    a => {
+      const button = el("button", "", logo(a.engine, 16), el("span", "title"), el("span", "soft"));
+      button.type = "button";
+      button.setAttribute("aria-haspopup", "dialog");
+      button.onclick = () => openAgent(button.agent);
+      return el("li", "", button);
+    }, (item, a) => {
+      const button = item.firstChild, title = button.querySelector(".title");
+      button.agent = a;
+      setText(title, a.title);
+      title.title = a.title;
+      button.lastChild.dataset.since = a.since;
+    });
+
+  const active = agents.filter(a => a.state === "working"), working = active.length;
+  const projects = new Set(active.map(a => folder(a.cwd)));
+  for (const { chat } of rows) if (chat?.waitingFor) projects.add(folder(chat.cwd));
+  setText($("headline"), working ? working + (working === 1 ? " agent working" : " agents working") : "All quiet");
+  const last = past.find(r => r.status === "success");
+  // Includes chats that still show a run that just ended.
+  const idle = [...chats.values()].filter(c => c.state === "waiting" && !c.waitingFor).length;
+  setText($("subline"), idle ? idle + (idle === 1 ? " chat is" : " chats are") + " waiting for you"
+    : working ? "In " + joined([...projects].sort()) : last ? "Last finished: " + (last.title || TASKS[last.task_type]) + ", " + ago(last.end) : "");
+  document.title = working ? working + " working - Dispo" : "Dispo";
+}
+
+/* ---- usage ---- */
+
+// "Dec 30, 4:10pm" or "Jan 5, 2027, 2pm", in local time
+function resetText(text) {
+  const m = text.match(/^([A-Z][a-z]{2}) (\d+)(?:, (\d{4}))?(?:,| at) (\d+)(?::(\d+))?(am|pm)/);
+  if (!m) return text ? "Resets " + text : "";
+  const hour = m[4] % 12 + (m[6] === "pm" ? 12 : 0), today = new Date();
+  const at = new Date(`${m[1]} ${m[2]} ${m[3] || today.getFullYear()} ${hour}:${m[5] || "00"}`);
+  if (!m[3] && at < today - 86400000 * 180) at.setFullYear(at.getFullYear() + 1);
+  const left = at / 1000 - now();
+  if (left <= 0) return "Resets now";
+  if (left < 86400) return "Resets in " + (left < 3600 ? Math.ceil(left / 60) + " min" : Math.floor(left / 3600) + " h " + Math.floor(left % 3600 / 60) + " min");
+  if (TV) return "Resets in " + Math.floor(left / 86400) + " d " + Math.floor(left % 86400 / 3600) + " h";
+  return "Resets " + at.toLocaleDateString([], { weekday: "long" });
+}
+
+function windowParts(label) {
+  const m = label.match(/^(.*?)\s*(5h|week)$/);
+  return m ? { group: m[1], name: m[2] === "5h" ? "5 hours" : "Week" } : { group: "", name: label };
+}
+
+const ENGINES = { Claude: "claude", Codex: "codex", Antigravity: "agy" };
+
+function showUsage(usage) {
+  sync($("usage"), usage.accounts, a => a.name, a => el("section", "account " + (ENGINES[a.name] || ""),
+    el("div", "who", logo(ENGINES[a.name], 20), a.name), el("div", "pair"), el("div", "also")), (node, a) => {
+    const [, pair, also] = node.children, first = a.windows.length ? windowParts(a.windows[0].label).group : "";
+    const main = a.windows.filter(w => windowParts(w.label).group === first), rest = a.windows.filter(w => !main.includes(w));
+    sync(pair, main, w => w.label, w => el("div", "", el("div", "left", el("span"), el("small", "", "%")), el("div", "meter", el("i")),
+      el("div", "label", windowParts(w.label).name), el("div", "soft")), (box, w) => {
+      setText(box.querySelector(".left span"), String(Math.round(w.left)));
+      box.querySelector("i").style.width = w.left + "%";
+      setText(box.lastChild, w.left > 99.5 ? "Not used yet" : resetText(w.resets));
+      setText(box.querySelector(".label"), windowParts(w.label).name + (w.left < 20 ? TV ? ", low" : ", running low" : ""));
+    });
+    pair.hidden = !main.length;
+    const tightest = rest.reduce((low, w) => !low || w.left < low.left ? w : low, null);
+    also.replaceChildren(...(a.note ? [a.note] : tightest ? [windowParts(tightest.label).group + " models through Antigravity: ", el("b", "", Math.round(tightest.left) + "%")] : []));
+    also.hidden = !also.childNodes.length;
+    also.classList.toggle("extra", !a.note);
+  });
+}
+
+/* ---- actions ---- */
+
+async function request(path, options, seconds) {
+  const control = new AbortController(), limit = setTimeout(() => control.abort(), seconds * 1000);
+  try {
+    const response = await fetch(path, { ...options, signal: control.signal });
+    return { status: response.status, data: response.status === 403 ? null : await response.json().catch(() => null) };
+  } finally {
+    clearTimeout(limit);
+  }
+}
+
+async function read(path) {
+  const response = await request(path, {}, 20);
+  if (response.status !== 200) throw new Error(response.status === 404 ? "gone" : "HTTP " + response.status);
+  return response.data;
+}
+
+async function act(path, data) {
+  const body = JSON.stringify(data);
+  if (body.length > 20000) throw new Error("This text is too long. Shorten it and try again.");
+  let response;
+  try {
+    response = await request(path, { method: "POST", headers: { "Content-Type": "application/json", "X-Token": TOKEN }, body }, 60);
+  } catch {
+    throw new Error("No answer from Dispo. Look at the map before you try again.");
+  }
+  if (response.status === 403) {
+    // The server restarted, so this page has an old token. A fresh page that is refused as well must not reload forever.
+    if (sessionStorage.refused === TOKEN) throw new Error("Dispo refused this. Close this window and type /dispo in Claude Code.");
+    sessionStorage.refused = TOKEN;
+    const panel = document.querySelector("dialog[open]");
+    sessionStorage.again = JSON.stringify({ panel: panel?.id, agent: shown?.id });
+    location.reload();
+    return new Promise(() => {});
+  }
+  if (response.status !== 200) throw new Error(response.data?.error || "That did not work. Look at the map before you try again.");
+  return response.data;
+}
+
+// Shows what an action is doing and how it ended. A second click while it runs does nothing.
+async function run(button, doing, work) {
+  if (button.disabled || button.getAttribute("aria-disabled")) return;
+  const said = button.closest("dialog").querySelector(".said");
+  button.setAttribute("aria-disabled", true);
+  setText(said, doing);
+  try {
+    setText(said, await work() || "");
+  } catch (e) {
+    setText(said, e.message);
+  } finally {
+    button.removeAttribute("aria-disabled");
+  }
+}
+
+function open(panel) {
+  setText(panel.querySelector(".said"), "");
+  $("tip").hidden = true;
+  if (!panel.open) panel.showModal();
+}
+
+for (const panel of document.querySelectorAll("dialog")) {
+  panel.querySelector(".close").onclick = () => panel.close();
+  panel.onpointerdown = e => { if (e.target === panel && e.clientX < panel.getBoundingClientRect().left) panel.close(); };
+}
+
+// What was typed survives a reload.
+for (const input of [$("task-text"), $("rule-text")]) {
+  input.value = sessionStorage[input.id] || "";
+  input.addEventListener("input", () => {
+    sessionStorage[input.id] = input.value;
+    setText(input.closest("dialog").querySelector(".said"), "");
+  });
+}
+
+function fill(input, text) {
+  input.value = sessionStorage[input.id] = text;
+}
+
+/* new task */
+
+let projects = [];
+
+function showProject() {
+  const chosen = projects.find(p => p.path === $("project").value);
+  setText($("project-path"), chosen ? chosen.path : projects.length ? "" : "Use Claude Code in a project once, then it is listed here.");
+}
+
+async function openTask(text) {
+  const typed = $("task-text"), before = typed.value.trim();
+  if (text && !before.includes(text)) fill(typed, before ? before + "\n\n" + text : text);
+  open($("task"));
+  typed.focus();
+  try {
+    projects = await read("/api/projects");
+  } catch {
+    return setText($("task").querySelector(".said"), "The projects could not be loaded. Close this panel and open it again.");
+  }
+  const select = $("project"), chosen = select.value || localStorage.project;
+  const names = projects.map(p => p.name);
+  sync(select, projects, p => p.path, p => el("option"), (option, p) => {
+    const twice = names.filter(n => n === p.name).length > 1, above = p.path.split(/[\\/]/).filter(Boolean).slice(-2, -1)[0];
+    option.value = p.path;
+    setText(option, twice && above ? p.name + " (in " + above + ")" : p.name);
+  });
+  select.value = projects.some(p => p.path === chosen) ? chosen : projects[0]?.path;
+  showProject();
+}
+
+$("open-task").onclick = () => openTask();
+$("project").onchange = () => {
+  localStorage.project = $("project").value;
+  showProject();
+};
+$("task-form").onsubmit = e => {
+  e.preventDefault();
+  run($("start"), "Starting", async () => {
+    const project = $("project").value, text = $("task-text").value;
+    if (!project) throw new Error("Choose a project first.");
+    if (!text.trim()) throw new Error("Write what should be done first.");
+    const started = await act("/api/start", { project, text });
+    localStorage.project = project;
+    if ($("task-text").value === text) fill($("task-text"), "");
+    return "Started in " + started.project + ". It shows up on the map by itself.";
+  });
+};
+$("task-text").onkeydown = e => {
+  if (e.key !== "Enter" || !(e.ctrlKey || e.metaKey) || e.isComposing) return;
+  e.preventDefault();
+  if (!e.repeat) $("task-form").requestSubmit();
+};
+addEventListener("keydown", e => {
+  if (VIEW || e.key.toLowerCase() !== "n" || e.repeat || e.ctrlKey || e.altKey || e.metaKey || $("open-task").disabled) return;
+  if (document.querySelector("dialog[open]") || e.target.closest?.("input, textarea, select, [contenteditable]")) return;
+  e.preventDefault();  // or the letter lands in the text field
+  openTask();
+});
+
+/* one agent */
+
+let shown = null, settled = false;
+
+function showAgent(a) {
+  const panel = $("agent"), ended = hasEnded(a), can = !VIEW && a.kind === "delegate" && a.state === "working";
+  shown = a;
+  panel.className = "panel " + a.engine;
+  if (panel.querySelector(".bar-top .logo")?.getAttribute("aria-label") !== LANES[a.engine]) {
+    panel.querySelector(".bar-top .logo")?.remove();
+    if (LANES[a.engine]) $("agent-title").before(logo(a.engine, 20));
+  }
+  setText($("agent-title"), a.title);
+  setText($("agent-project"), a.cwd ? folder(a.cwd) : "Unknown");
+  setText($("agent-path"), a.cwd === folder(a.cwd) ? "" : a.cwd);
+  setText($("agent-model"), (a.kind === "subagent" ? "Subagent, " : "") + modelName(a.model, a.engine));
+  const clock = $("agent-clock"), usual = panel.querySelector(".usual");
+  setText($("agent-state"), ended ? endText(a, true) : a.state === "working" ? "Working, " : "Waiting, ");
+  if (ended) {
+    delete clock.dataset.since;
+    setText(clock, "");
+  } else {
+    clock.dataset.since = a.since;
+    setText(clock, length(now() - a.since));
+  }
+  usual.hidden = !(a.usual && a.state === "working");
+  if (usual.hidden) delete usual.dataset.usual;
+  else Object.assign(usual.dataset, { usual: a.usual, from: a.since });
+  $("agent-reason").hidden = !(ended && a.reason && a.status !== "stopped");
+  setText($("agent-reason"), a.reason || "");
+  $("open-folder").hidden = VIEW || !a.cwd;
+  if (!can) $("confirm").hidden = true;
+  $("stop").hidden = !can || !$("confirm").hidden;
+  $("agent-report").hidden = !a.report;
+  setText(panel.querySelector(".report"), a.report || "");
+  setText($("agent-report").lastChild, a.cut ? "Only the first 40,000 characters are shown." : "");
+  $("agent-steps").hidden = ended && !a.steps.length;
+  sync(panel.querySelector(".steps"), a.steps.length ? a.steps : ["Starting"], (_, i) => i, () => el("span"), setText);
+  panel.querySelector(".steps").classList.toggle("ended", ended);
+}
+
+async function loadAgent() {
+  const id = shown.id;
+  try {
+    const found = await read("/api/agent?id=" + encodeURIComponent(id));
+    if (shown.id !== id) return;
+    showAgent(found);
+    settled = hasEnded(found);
+  } catch (e) {
+    if (e.message !== "gone" || shown.id !== id) return;  // otherwise the next update tries again
+    settled = true;
+    if (hasEnded(shown)) return;
+    delete $("agent-clock").dataset.since;
+    setText($("agent-clock"), "");
+    setText($("agent-state"), "Ended");
+    $("stop").hidden = $("confirm").hidden = true;
+  }
+}
+
+function openAgent(a) {
+  settled = VIEW;  // other devices only get what the map shows
+  $("confirm").hidden = true;
+  showAgent(a);
+  open($("agent"));
+  $("agent").scrollTop = 0;
+  if (!VIEW) loadAgent();
+}
+
+$("open-folder").onclick = () => run($("open-folder"), "Opening", async () => { await act("/api/open", { id: shown.id }); });
+function askToStop(asking) {
+  $("confirm").hidden = !asking;
+  $("stop").hidden = asking;
+  $(asking ? "keep-going" : "stop").focus();
+}
+$("stop").onclick = () => askToStop(true);
+$("keep-going").onclick = () => askToStop(false);
+$("stop-now").onclick = () => run($("stop-now"), "Stopping", async () => {
+  await act("/api/stop", { id: shown.id });
+  await loadAgent();
+  $("agent").querySelector(".close").focus();
+  poll();
+  return "Stopped. If it was changing files, the next run that edits this project asks to check them first.";
+});
+
+/* rules */
+
+function ruleRow(section, text) {
+  const words = el("span", "text", text), button = el("button", "button quiet act", "Remove"), row = el("li", "", words, button);
+  let undo = null;
+  button.type = "button";
+  button.setAttribute("aria-label", "Remove: " + text);
+  button.onclick = () => run(button, "", async () => {
+    if (undo) await act("/api/rules/restore", { undo });
+    undo = undo ? null : (await act("/api/rules/remove", { section, rule: text })).undo;
+    row.classList.toggle("removed", !!undo);
+    setText(words, undo ? "Removed: " + text : text);
+    setText(button, undo ? "Undo" : "Remove");
+    button.setAttribute("aria-label", (undo ? "Undo removing: " : "Remove: ") + text);
+  });
+  return row;
+}
+
+function ruleSection(name, rules) {
+  const list = el("ul", "list", ...rules.map(text => ruleRow(name, text)));
+  const none = el("p", "soft", "No rules yet. Add one above, or let them be learned from your messages.");
+  none.hidden = !!rules.length;
+  return el("section", "", el("h3", "", name), list, none);
+}
+
+async function openRules() {
+  open($("rules"));
+  let data;
+  try {
+    data = await read("/api/rules");
+  } catch {
+    return setText($("rules").querySelector(".said"), "The rules could not be loaded. Close this panel and open it again.");
+  }
+  const everywhere = data.sections.find(s => s.name === "Everywhere") || { name: "Everywhere", rules: [] };
+  $("rule-list").replaceChildren(...[everywhere, ...data.sections.filter(s => s !== everywhere)].map(s => ruleSection(s.name, s.rules)));
+  $("calls").hidden = false;
+  for (const box of callBoxes) box.checked = data.calls[box.value];
+  $("no-problems").hidden = !!data.problems.length;
+  $("problems").replaceChildren(...data.problems.map(p => {
+    const button = el("button", "button quiet act", "Work on this");
+    button.type = "button";
+    button.setAttribute("aria-label", "Work on this: " + p.problem);
+    button.onclick = () => {
+      $("rules").close();
+      openTask(p.problem + (p.quote ? '\n\nWhat I said: "' + p.quote + '"' : ""));
+    };
+    return el("li", "", el("span", "text", p.problem, el("small", "", (p.quote ? '"' + p.quote + '"' : "") + (p.date ? " " + p.date : ""))), button);
+  }));
+  showActions();
+}
+
+$("open-rules").onclick = openRules;
+
+const callBoxes = document.querySelectorAll("#calls input");
+for (const box of callBoxes) {
+  box.onclick = e => { if (box.getAttribute("aria-disabled")) e.preventDefault(); };  // still saving
+  box.onchange = () => run(box, "", async () => {
+    try {
+      await act("/api/calls", { kind: box.value, on: box.checked });
+    } catch (e) {
+      box.checked = !box.checked;
+      throw e;
+    }
+    return "Saved.";
+  });
+}
+$("rule-form").onsubmit = e => {
+  e.preventDefault();
+  run(e.target.querySelector("button"), "Adding", async () => {
+    const text = $("rule-text").value;
+    if (!text.trim()) throw new Error("Write the rule first.");
+    const { rule } = await act("/api/rules/add", { rule: text });
+    if ($("rule-text").value === text) fill($("rule-text"), "");
+    const first = $("rule-list").firstChild;
+    first?.querySelector(".list").prepend(ruleRow("Everywhere", rule));
+    if (first) first.lastChild.hidden = true;
+    return "Added.";
+  });
+};
+
+/* sharing */
+
+let sharing = null;
+
+function showSharing(data) {
+  sharing = data;
+  const on = data.status !== "off", up = data.status === "on";
+  $("share-on").setAttribute("aria-checked", on);
+  $("share-problem").hidden = !on || up;
+  setText($("share-problem").firstChild, data.status === "paused" ? "Paused, this is a different network: " + data.network + "."
+    : data.status === "blocked" ? data.problem || "Starting." : "This PC is not in a local network. Sharing goes on once it is back.");
+  $("share-here").hidden = data.status !== "paused";
+  $("share-open").hidden = $("share-link").hidden = !up;
+  setText(document.querySelector(".address"), data.address);
+  $("share-asking").hidden = !data.waiting.length;
+  sync($("share-asking").lastChild, data.waiting, w => w.id, w => {
+    const allow = el("button", "button primary act", "Allow"), ignore = el("button", "button act", "Ignore"), who = w.name + ", " + w.address;
+    allow.type = ignore.type = "button";
+    allow.setAttribute("aria-label", "Allow " + who + ", code " + w.code);
+    ignore.setAttribute("aria-label", "Ignore " + who);
+    allow.onclick = () => share(allow, "allow", { id: w.id }, "Allowed. The device shows the page in a few seconds.");
+    ignore.onclick = () => share(ignore, "ignore", { id: w.id }, "Ignored.");
+    return el("div", "asking", el("div", "code", w.code), el("div", "soft", who), el("div", "actions", allow, ignore));
+  });
+  $("share-devices").hidden = !data.devices.length;
+  sync($("share-devices").lastChild, data.devices, x => x.id, x => {
+    const remove = el("button", "button quiet act", "Remove");
+    remove.type = "button";
+    remove.setAttribute("aria-label", "Remove " + x.name + ", " + x.address);
+    remove.onclick = () => share(remove, "remove", { id: x.id }, "Removed.");
+    return el("li", "", el("span", "text", x.name, el("small", "", x.address + ", since " + x.since)), remove);
+  });
+  $("share-awake").hidden = !data.awake;
+}
+
+const share = (button, action, data, done) => run(button, "One moment", async () => {
+  const inside = $("share").contains(document.activeElement);
+  showSharing(await act("/api/share/" + action, data));
+  if (inside && !$("share").contains(document.activeElement)) $("share-on").focus();  // its button is gone
+  return done;
+});
+
+async function loadSharing() {
+  try {
+    showSharing(await read("/api/share"));
+  } catch {
+    if (!sharing) setText($("share").querySelector(".said"), "The settings could not be loaded. Close this panel and open it again.");
+  }
+}
+
+function openSharing() {
+  open($("share"));
+  loadSharing();
+}
+
+$("open-share").onclick = openSharing;
+$("share-on").onclick = () => {
+  const on = $("share-on").getAttribute("aria-checked") !== "true";
+  share($("share-on"), "switch", { on }, on ? "" : "Nobody else can watch now.");
+};
+$("share-here").onclick = () => share($("share-here"), "here", {}, "");
+$("new-link").onclick = () => share($("new-link"), "new-link", {}, "The old link stopped working.");
+$("copy-link").onclick = () => run($("copy-link"), "", async () => {
+  try {
+    await navigator.clipboard.writeText(sharing.link);
+  } catch {
+    throw new Error("The browser did not allow copying. The link is " + sharing.link);
+  }
+  return "Copied.";
+});
+
+// Buttons that need the server are off while it is gone.
+function showActions() {
+  const offline = failed >= 2;  // one failed poll can be a hiccup
+  for (const button of document.querySelectorAll(".act")) button.disabled = offline;
+}
+
+let again = JSON.parse(sessionStorage.again || "null");
+delete sessionStorage.again;
+function openAgain(agents) {
+  const { panel, agent } = again, a = agents.find(a => a.id === agent);
+  again = null;
+  if (panel === "task") openTask();
+  else if (panel === "rules") openRules();
+  else if (panel === "share") openSharing();
+  else if (panel === "agent" && a) openAgent(a);
+  else return;
+  setText($(panel).querySelector(".said"), "Dispo had restarted, so nothing was done yet. Please try again.");
+}
+
+/* ---- keyboard and remote control ---- */
+
+// The arrow keys move the focus to the nearest control in that direction. Without one the page scrolls as usual.
+function moveFocus(key) {
+  const scope = document.querySelector("dialog[open]") || document, at = document.activeElement;
+  const all = [...scope.querySelectorAll("button, input, textarea, select, a[href]")].filter(n => !n.disabled && n.getClientRects().length);
+  if (!all.length) return false;
+  if (!all.includes(at)) {
+    focusOn(scope === document && document.querySelector(".agent") || all[0]);
+    return true;
+  }
+  const from = at.getBoundingClientRect(), across = key === "ArrowLeft" || key === "ArrowRight", back = key === "ArrowLeft" || key === "ArrowUp";
+  let best = null, least = Infinity;
+  for (const n of all) {
+    const to = n.getBoundingClientRect();
+    const ahead = across ? back ? from.left - to.right : to.left - from.right : back ? from.top - to.bottom : to.top - from.bottom;
+    if (n === at || ahead < -2) continue;
+    const beside = across ? Math.max(0, to.top - from.bottom, from.top - to.bottom) : Math.max(0, to.left - from.right, from.left - to.right);
+    const centers = across ? Math.abs(to.top + to.height / 2 - from.top - from.height / 2) : Math.abs(to.left - from.left);
+    const cost = Math.max(0, ahead) + beside * 3 + centers * .2;
+    if (cost < least) [best, least] = [n, cost];
+  }
+  if (best) focusOn(best);
+  return !!best;
+}
+
+function focusOn(node) {
+  node.focus();
+  node.scrollIntoView({ block: "nearest" });
+}
+
+const KEYS = { 37: "ArrowLeft", 38: "ArrowUp", 39: "ArrowRight", 40: "ArrowDown" };
+addEventListener("keydown", e => {
+  if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey || e.isComposing) return;
+  const field = e.target.closest?.("input, textarea, select");
+  let key = KEYS[e.keyCode];
+  if (e.key === "Backspace" && (!field || field.tagName === "SELECT")) {
+    const panel = document.querySelector("dialog[open]");
+    if (panel) panel.close();
+    else if (screen) $("more").focus(), screen = 0, redraw();
+    else return;
+    return e.preventDefault();
+  }
+  if (!key || !TV && !document.activeElement.matches("button:focus-visible")) return;
+  if (field) {  // arrows belong to the text, until it has no line left in that direction
+    const list = field.tagName === "SELECT", sideways = key === "ArrowLeft" || key === "ArrowRight";
+    if (list !== sideways) return;
+    if (list) key = key === "ArrowLeft" ? "ArrowUp" : "ArrowDown";  // up and down choose, so the other two leave
+    if (field.tagName === "TEXTAREA" && field.selectionStart !== (key === "ArrowUp" ? 0 : field.value.length)) return;
+  }
+  if (moveFocus(key)) e.preventDefault();
+});
+
+let idle;
+function awake() {
+  document.documentElement.classList.remove("idle");
+  clearTimeout(idle);
+  idle = setTimeout(() => document.documentElement.classList.toggle("idle", TV), 180000);
+}
+for (const type of ["pointermove", "pointerdown", "keydown"]) addEventListener(type, awake, { passive: true });
+awake();
+
+/* ---- updates ---- */
+
+// The device's own time, which also goes on while the PC cannot be reached.
+let minute;
+function showClock() {
+  const at = new Date(), clock = $("clock");
+  clearTimeout(minute);
+  minute = setTimeout(showClock, 60000 - at % 60000);  // tick() corrects it after a sleep
+  if (clock.textContent !== clockTime(at / 1000)) clock.replaceChildren(...clockTime(at / 1000).split(/(:)/).map(part => part === ":" ? el("span", "", part) : part));
+  clock.dateTime = at.toTimeString().slice(0, 5);
+}
+
+function tick() {
+  showClock();
+  for (const node of document.querySelectorAll("[data-since]")) setText(node, length(now() - node.dataset.since));
+  for (const node of document.querySelectorAll("[data-usual]")) {
+    const usual = +node.dataset.usual;
+    setText(node, now() - node.dataset.from > 2 * usual ? "longer than usual (" + minutes(usual) + ")" : "usually " + minutes(usual));
+  }
+  const checked = document.querySelector(".checked");
+  checked.hidden = !usageAt;
+  if (usageAt) setText(checked, "checked " + ago(usageAt));
+  placeRuns();
+}
+
+function showLive() {
+  const live = $("live"), offline = document.body.classList.contains("offline");
+  live.classList.toggle("on", !failed);
+  setText(live, offline && lastOk ? "Last update " + clockTime(lastOk) : failed ? "Reconnecting" : "Live");
+}
+
+const GONE = VIEW ? "Dispo is not running on the PC, or this device is in another network." : "Type /dispo in Claude Code to start it again.";
+let newest = null;
+
+function redraw() {
+  if (newest) showAgents(newest.agents, newest.history);
+  tick();
+}
+
+async function poll() {
+  if (busy) return;
+  busy = true;
+  clearTimeout(timer);
+  const began = performance.now();
+  try {
+    const { status, data } = await request(fresh ? "/api/state?fresh" : "/api/state", {}, VIEW ? 6 : 10);  // on Wi-Fi a new try beats a long wait
+    if (VIEW && status === 403) return location.reload();  // not allowed any more, the server says what to do
+    if (status !== 200 || !data) throw new Error("HTTP " + status);
+    page ??= data.page;
+    // An update changed this page. An open panel is left alone, the page reloads once it is closed.
+    if (data.page !== page && !document.querySelector("dialog[open]")) return location.reload();
+    failed = 0;
+    fresh = false;
+    frozen = null;
+    lastOk = data.now;
+    offset = data.now - Date.now() / 1000;
+    document.body.classList.remove("offline");
+    runs = data.runs;
+    usageAt = data.usage.at;
+    newest = data;
+    showAgents(data.agents, data.history);
+    setText($("open-share"), data.asking ? "Share, " + data.asking + " waiting" : "Share");
+    showUsage(data.usage);
+    $("memory").hidden = !data.memory;
+    setText($("memory"), data.memory);
+    showLive();
+    showActions();
+    if (again) openAgain(data.agents);
+    if ($("agent").open && !settled) loadAgent();
+    if ($("agent").open && VIEW) showAgent(data.agents.find(a => a.id === shown.id) || shown);
+    if ($("share").open) loadSharing();
+    tick();
+  } catch (e) {
+    console.error(e);
+    if (!failed++) lostAt = began;
+    // Wi-Fi that renews its connection or a restart of the server is over within seconds.
+    if (failed >= 2 && performance.now() - lostAt >= 15000) {
+      if (lastOk) frozen = lastOk;
+      document.body.classList.add("offline");
+      setText($("headline"), "Disconnected");
+      setText($("subline"), GONE);
+      tick();
+    }
+    showLive();
+    showActions();
+  } finally {
+    busy = false;
+    timer = setTimeout(poll, failed || !document.hidden ? 2000 : 60000);
+  }
+}
+const pollIfSeen = () => {
+  if (document.hidden) return;
+  fresh = true;
+  poll();
+};
+document.addEventListener("visibilitychange", pollIfSeen);
+for (const type of ["focus", "online", "pageshow"]) addEventListener(type, pollIfSeen);
+for (const note of document.querySelectorAll(".lost")) setText(note, "Disconnected. " + GONE);
+document.body.classList.toggle("view", VIEW);
+if (VIEW) setText($("empty"), "Nothing is running on the PC right now.");
+layout();
+let resizing;
+addEventListener("resize", () => {
+  cancelAnimationFrame(resizing);
+  resizing = requestAnimationFrame(() => {
+    layout();
+    redraw();
+  });
+});
+drawLanes();
+$("clock").dataset.morning = clockTime(new Date(2000, 0, 1, 10) / 1000);
+$("clock").dataset.evening = clockTime(new Date(2000, 0, 1, 22) / 1000);
+setInterval(tick, 1000);
+poll();
+</script>
+</body>
+</html>

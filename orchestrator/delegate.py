@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import signal
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -32,9 +33,24 @@ API_KEY_VARS = {
     "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY",
     "GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTIGRAVITY_API_KEY",
 }
+# Every program we start gets this. Without a console of our own, Windows would open a window for each of them.
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+CALLER = "ORCH_CALLER"  # set for the Claude that phones the user, so that our hooks leave it alone
+CALL_PREFIX = "orch-call-"  # its folder, which also tells its transcript from those of real chats
 NO_CWD_LOOKUP = "NoDefaultCurrentDirectoryInExePath"
 MAX_SCAN_FILES = 20000
 KEEP_RUNS_DAYS = 30
+MAX_PREFERENCES_CHARS = 5000
+MODEL_COOLDOWN_HOURS = 6
+STALL_SECONDS = 480  # longer than a normal long test run
+STALLED = "stalled"
+ENDED = "ended"
+DENIED = "stopped halfway, it was not allowed to use: "
+DEFAULT_PREFERENCES = ("~/.claude/orchestrator/taste.md",)
+TASTE_PREAMBLE = (
+    "# How you like things\n"
+    "Learned from your own messages. Change or delete any line, a deleted rule does not come back."
+)
 
 
 class UsageError(Exception):
@@ -48,6 +64,7 @@ def env_path(name, default):
 ROUTES = env_path("ORCH_ROUTES", Path(__file__).resolve().with_name("routes.json"))
 COOLDOWNS = env_path("ORCH_COOLDOWNS", "~/.cache/agent-cooldowns.json")
 LOG_DIR = env_path("ORCH_LOG_DIR", "~/.cache/agent-orchestrator")
+TASTE = env_path("ORCH_TASTE", Path(__file__).resolve().with_name("taste.md"))
 
 
 def stamp(epoch=None):
@@ -80,13 +97,15 @@ def config_problems(cfg):
     if cfg.get("version") != 1:
         bad.append("version must be 1")
     minimums = {key for key in cfg if key.endswith("_min_remaining_pct")}
-    for key in sorted(minimums | {"cooldown_minutes", "agy_min_remaining_pct", "timeout_seconds", "max_output_chars"}):
+    for key in sorted(minimums | ({"save_below_pct"} & cfg.keys()) | {"cooldown_minutes", "agy_min_remaining_pct", "timeout_seconds", "max_output_chars"}):
         value = cfg.get(key)
         if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
             bad.append(f"{key} must be a non-negative number")
     for key in ("rate_limit_patterns", "auth_error_patterns"):
         if not strings(cfg.get(key)):
             bad.append(f"{key} must be a list of strings")
+    if "model_error_patterns" in cfg and not strings(cfg["model_error_patterns"]):
+        bad.append("model_error_patterns must be a list of strings")
     engines, routes = cfg.get("engines"), cfg.get("routes")
     if not isinstance(engines, dict) or not isinstance(routes, dict):
         return bad + ["engines and routes must be objects"]
@@ -100,14 +119,29 @@ def config_problems(cfg):
         unknown -= {"prompt", "cwd", "outfile"}
         if unknown:
             bad.append(f"engine '{name}' has unknown placeholders: {', '.join(sorted(unknown))}")
-        for key in ("quota_command", "login_check"):
+        for key in ("quota_command", "login_check", "resume_args"):
             if key in spec and not strings(spec[key]):
                 bad.append(f"engine '{name}' {key} must be a command list")
+            elif key in spec:
+                placeholders = set(re.findall(r"\{(\w+)\}", " ".join(spec[key])))
+                if key == "resume_args":
+                    unknown = placeholders - {"prompt", "cwd", "outfile", "session"}
+                    if unknown:
+                        bad.append(f"engine '{name}' has unknown resume_args placeholders: {', '.join(sorted(unknown))}")
+                elif "session" in placeholders:
+                    bad.append(f"engine '{name}' session placeholder is only allowed in resume_args")
         if spec.get("quota_protocol") not in (None, "codex_app_server"):
             bad.append(f"engine '{name}' has an unknown quota_protocol")
+        stall = spec.get("stall_seconds", 1)
+        if isinstance(stall, bool) or not isinstance(stall, (int, float)) or stall <= 0:
+            bad.append(f"engine '{name}' stall_seconds must be a positive number")
+        if not valid_pools(spec.get("pools", [])):
+            bad.append(f"engine '{name}' pools must be a list of objects with a name, and valid patterns for model and quota_row_pattern")
         task_args = spec.get("task_args", {})
         if not isinstance(task_args, dict) or any(t not in routes or not strings(a) for t, a in task_args.items()):
             bad.append(f"engine '{name}' task_args must map existing routes to argument lists")
+        elif any("{session}" in a for args in task_args.values() for a in args):
+            bad.append(f"engine '{name}' session placeholder is only allowed in resume_args")
     for task in TASK_TYPES:
         if task not in routes:
             bad.append(f"missing route '{task}'")
@@ -121,7 +155,69 @@ def config_problems(cfg):
     read_only = cfg.get("read_only_task_types")
     if not isinstance(read_only, list) or any(t not in routes for t in read_only):
         bad.append("read_only_task_types must list existing routes")
+    memory, phone = cfg.get("memory", {}), cfg.get("phone", {})
+    if not isinstance(memory, dict) or any(isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0 for v in memory.values()):
+        bad.append("memory must map min_free_gb and min_commit_gb to numbers")
+    if not isinstance(phone, dict) or any(not isinstance(v, str) or not v for v in phone.values()):
+        bad.append("phone must map model and effort to names")
+    prefs = cfg.get("preferences_files", [])
+    if not isinstance(prefs, list) or any(not isinstance(p, str) or not p for p in prefs):
+        bad.append("preferences_files must be a list of paths")
     return bad
+
+
+def valid_pools(pools):
+    try:
+        for pool in pools:
+            re.compile(pool["model"])
+            re.compile(pool["quota_row_pattern"])
+        return isinstance(pools, list) and all(re.fullmatch(r"[\w-]+", pool["name"]) for pool in pools)
+    except (TypeError, KeyError, re.error):
+        return False
+
+
+def preference_paths(cfg):
+    default = [str(TASTE)] if os.environ.get("ORCH_TASTE") else list(DEFAULT_PREFERENCES)
+    raw = cfg["preferences_files"] if "preferences_files" in cfg else default
+    return [TASTE if os.environ.get("ORCH_TASTE") and p == DEFAULT_PREFERENCES[0] else Path(p).expanduser() for p in raw]
+
+
+def is_taste_file(path):
+    return path.name == "taste.md" or (bool(os.environ.get("ORCH_TASTE")) and path == TASTE)
+
+
+def parse_taste(text):
+    """Return (preamble, [(heading, [non-empty lines]), ...]) from taste.md."""
+    preamble, sections, current = [], [], None
+    for raw in text.splitlines():
+        if raw.startswith("## ") and raw[3:].strip():
+            current = []
+            sections.append((raw[3:].strip(), current))
+        elif current is None:
+            preamble.append(raw)
+        elif raw.strip():
+            current.append(raw)
+    return "\n".join(preamble).strip(), sections
+
+
+def load_preferences(cfg, project):
+    chunks = []
+    wanted = {"Everywhere", f"Only in {project}"} if project else {"Everywhere"}
+    for path in preference_paths(cfg):
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+        except OSError:
+            continue
+        if is_taste_file(path):
+            _, sections = parse_taste(text)
+            parts = [f"## {head}\n" + "\n".join(lines) for head, lines in sections if head in wanted and lines]
+            chunk = "\n\n".join(parts)
+        else:
+            chunk = text.strip()
+        if chunk:
+            chunks.append(chunk)
+    text = "\n\n".join(chunks)
+    return text if len(text) <= MAX_PREFERENCES_CHARS else text[:MAX_PREFERENCES_CHARS + 1].rpartition("\n")[0]
 
 
 # ---------------------------------------------------------------- processes
@@ -131,10 +227,16 @@ def child_env():
     return {k: v for k, v in os.environ.items() if k.upper() not in API_KEY_VARS | {NO_CWD_LOOKUP.upper()}}
 
 
+def own_chat_env():
+    """The environment for a new Claude Code that must not count as part of the chat it is started from."""
+    return {k: v for k, v in child_env().items()
+            if not k.upper().startswith("CLAUDE_CODE_") and k.upper() not in ("CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT")}
+
+
 def kill_tree(proc):
     """Killing only the direct child would leave the real CLI running behind its .cmd or node wrapper."""
     if os.name == "nt":
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, creationflags=NO_WINDOW)
     else:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -143,25 +245,48 @@ def kill_tree(proc):
     proc.wait(10)
 
 
-def run(argv, cwd=None, timeout=30, stdin_text=None):
-    """Return (exit code or None on timeout, stdout, stderr).
+def wait_while_active(proc, out, timeout, stall, finished):
+    """Wait for the exit code. Returns None after the timeout, STALLED once the output has been silent for too long,
+    or ENDED once finished() says that nothing more is needed.
+
+    Silence only counts after the first output, because some programs print nothing until they are done.
+    It adds up the waiting itself instead of reading the clock, so time the PC slept does not count.
+    """
+    end, size, silent = time.time() + timeout, 0, 0
+    while silent < stall:
+        step = min(1, max(end - time.time(), 0))
+        try:
+            return proc.wait(step)
+        except subprocess.TimeoutExpired:
+            if time.time() >= end:
+                return None
+        if finished and finished():
+            return ENDED
+        now = os.fstat(out.fileno()).st_size
+        silent, size = silent + step if now and now == size else 0, now
+    return STALLED
+
+
+def run(argv, cwd=None, timeout=30, stdin_text=None, stdout_path=None, stall=float("inf"), env=None, finished=None):
+    """Return (exit code, None on timeout, STALLED or ENDED; stdout; stderr).
 
     Output goes to files, not pipes, so a leftover grandchild holding a pipe open cannot hang us.
+    With stdout_path the dashboard can read along while the engine works.
     """
-    with tempfile.TemporaryFile() as fin, tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+    out_file = open(stdout_path, "w+b") if stdout_path else tempfile.TemporaryFile()
+    with out_file as out, tempfile.TemporaryFile() as fin, tempfile.TemporaryFile() as err:
         if stdin_text is not None:
             fin.write(stdin_text.encode("utf-8"))
             fin.seek(0)
         proc = subprocess.Popen(
-            argv, cwd=cwd, env=child_env(), stdout=out, stderr=err,
+            argv, cwd=cwd, env=env or child_env(), stdout=out, stderr=err,
             stdin=subprocess.DEVNULL if stdin_text is None else fin,
-            start_new_session=os.name != "nt",
+            start_new_session=os.name != "nt", creationflags=NO_WINDOW,
         )
         try:
-            code = proc.wait(timeout)
-        except subprocess.TimeoutExpired:
-            kill_tree(proc)
-            code = None
+            code = wait_while_active(proc, out, timeout, stall, finished)
+            if code in (None, STALLED, ENDED):
+                kill_tree(proc)
         except BaseException:
             kill_tree(proc)
             raise
@@ -172,9 +297,16 @@ def run(argv, cwd=None, timeout=30, stdin_text=None):
         return (code, *texts)
 
 
+def detach(argv):
+    """Start a program that outlives this one, holds none of its pipes and opens no console window."""
+    null = subprocess.DEVNULL
+    subprocess.Popen(argv, stdin=null, stdout=null, stderr=null, cwd=str(Path(__file__).resolve().parent),
+                     start_new_session=os.name != "nt", creationflags=NO_WINDOW)
+
+
 def build_argv(template, binary, values):
     """Fill placeholders in one pass, so a prompt that contains "{cwd}" stays untouched."""
-    argv = [binary] + [re.sub(r"\{(prompt|cwd|outfile)\}", lambda m: values[m[1]], a) for a in template[1:]]
+    argv = [binary] + [re.sub(r"\{(prompt|cwd|outfile|session)\}", lambda m: values[m[1]], a) for a in template[1:]]
     if binary.lower().endswith((".cmd", ".bat")):
         # cmd.exe cuts arguments at a newline and executes what follows an ampersand.
         unsafe = next((a for a in argv[1:] if re.search(r'[\r\n"%&|<>^]', a)), None)
@@ -189,8 +321,7 @@ def build_argv(template, binary, values):
 # ---------------------------------------------------------------- results
 
 
-def read_result(code, stdout, stderr, outfile_text):
-    """Return (failed, answer, error text) from a Codex JSONL stream, an agy envelope, or plain text."""
+def stream_events(stdout):
     events = []
     try:
         events = [json.loads(stdout)]
@@ -201,16 +332,36 @@ def read_result(code, stdout, stderr, outfile_text):
                     events.append(json.loads(line))
                 except ValueError:
                     pass
-    events = [e for e in events if isinstance(e, dict)]
-    failed, answer, errors = code != 0, "" if events else stdout, []
+    return [e for e in events if isinstance(e, dict)]
+
+
+def read_result(code, stdout, stderr, outfile_text):
+    """Return (failed, answer, error text, session) from a Codex JSONL stream, an agy envelope, or plain text."""
+    events = stream_events(stdout)
+    failed, answer, errors, session = code != 0, "" if events else stdout, [], None
     for event in events:
+        if event.get("type") == "thread.started":
+            session = valid_session(event.get("thread_id")) or session
+        elif event.get("event") in ("init", "step_update"):
+            # After a timeout there is no result, but every step names the conversation.
+            inner = event.get(event["event"])
+            for source in (event, inner if isinstance(inner, dict) else {}):
+                session = valid_session(source.get("conversation_id")) or session
         if event.get("event") == "result":
             event = event.get("result") or {}
+            if not isinstance(event, dict):
+                continue
         if "status" in event and "response" in event:
+            session = valid_session(event.get("conversation_id")) or session
             answer = event["response"] or ""
             if event["status"] != "SUCCESS":
                 failed = True
                 errors.append(str(event.get("error") or f"status {event['status']}"))
+            elif not answer and event.get("denied_actions"):
+                # After a denied command agy gives up without an answer, but still reports SUCCESS.
+                failed = True
+                denied = ", ".join(str(a.get("action")) for a in event["denied_actions"])
+                errors.append(DENIED + denied)
         elif event.get("type") == "turn.failed":
             failed = True
             errors.append(str((event.get("error") or {}).get("message", "turn failed")))
@@ -219,7 +370,39 @@ def read_result(code, stdout, stderr, outfile_text):
     if outfile_text is not None:
         answer = outfile_text
     tail = stderr[-2000:] if events else stderr[-2000:] + "\n" + stdout[-2000:]
-    return failed, answer.strip(), "\n".join(dict.fromkeys(errors)) or tail.strip()
+    return failed, answer.strip(), "\n".join(dict.fromkeys(errors)) or tail.strip(), session
+
+
+def open_command(stdout):
+    """The command an engine started last and never got back, or an empty string."""
+    started = {}
+    for event in stream_events(stdout):
+        step, item = event.get("step_update"), event.get("item")
+        if isinstance(step, dict):
+            info = step.get("tool_info")
+            args = info.get("parameters") if isinstance(info, dict) else None
+            ident, command = step.get("step_index"), args.get("CommandLine") if isinstance(args, dict) else None
+            going = step.get("state") == "ACTIVE"
+        elif isinstance(item, dict):
+            ident, command, going = item.get("id"), item.get("command"), event.get("type") == "item.started"
+        else:
+            continue
+        started.pop(str(ident), None)
+        if going and isinstance(command, str):
+            started[str(ident)] = command
+    return " ".join(list(started.values())[-1].split())[:200] if started else ""
+
+
+def continuation(status, reason, command):
+    """What an engine is told when its cut off conversation goes on."""
+    text = "You were cut off: " + reason.partition(", it was running: ")[0] + "."
+    if status == "denied":
+        text += " Do not try that command again, find another way."
+    elif command:
+        # Without what cmd.exe would interpret, see build_argv().
+        shown = re.sub(r'["%&|<>^]', " ", command)
+        text += f" This command never came back: {shown} . Run long commands in the foreground with their own time limit."
+    return text + " Continue from where you are and finish the task."
 
 
 def matches(patterns, text):
@@ -229,12 +412,19 @@ def matches(patterns, text):
     )
 
 
-def classify(cfg, code, failed, answer, error):
+def classify(cfg, code, failed, answer, error, stall, command):
+    running = f", it was running: {command}" if command else ""
     if code is None:
-        return "timeout", f"no result after {cfg['timeout_seconds']}s"
+        return "timeout", f"no result after {cfg['timeout_seconds']}s{running}"
+    if code == STALLED:
+        return "stalled", f"no sign of life for {f'{stall / 60:g} minutes' if stall >= 60 else f'{stall:g}s'}{running}"
     if failed:
         kind = "other_error"
-        if matches(cfg["rate_limit_patterns"], error):
+        if error.startswith(DENIED):
+            kind = "denied"
+        elif matches(cfg.get("model_error_patterns", []), error):
+            kind = "model_unavailable"
+        elif matches(cfg["rate_limit_patterns"], error):
             kind = "rate_limit"
         elif matches(cfg["auth_error_patterns"], error):
             kind = "auth"
@@ -307,11 +497,100 @@ def write_cooldowns(data):
         raise
 
 
-def log_attempt(task_type, cwd, attempt, output_path):
+def log_attempt(task_type, cwd, title, model, attempt, output_path, parent, session=None, resumed=False, bench=False, titled=False):
     LOG_DIR.mkdir(parents=True, exist_ok=True)
-    line = {"time": stamp(), "task_type": task_type, "cwd": str(cwd), **attempt, "output_path": output_path}
+    line = {
+        "time": stamp(), "task_type": task_type, "cwd": str(cwd), "title": title, "titled": titled, "model": model, **attempt,
+        "output_path": output_path, "parent": parent, "session": session,
+    }
+    if resumed:
+        line["resumed"] = True
+    if bench:
+        line["bench"] = True
     with open(LOG_DIR / "delegate.log.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps(line, ensure_ascii=False) + "\n")
+
+
+def discard(path):
+    """Delete a file. Windows refuses while the dashboard reads it, so try again, but never fail the run over it."""
+    for _ in range(10):
+        try:
+            return path.unlink()
+        except FileNotFoundError:
+            return
+        except OSError:
+            time.sleep(0.05)
+
+
+def claim_file(path, text, expired):
+    """Create a file that only one process can own. An old one is taken over once expired(path) says so."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for _ in range(2):
+        try:
+            with open(path, "x", encoding="utf-8") as f:
+                f.write(text)
+            return True
+        except FileExistsError:
+            if not expired(path):
+                return False
+        except PermissionError:  # Windows is just deleting it
+            return False
+        old = path.with_name(f"{path.name}.{os.getpid()}-{time.monotonic_ns()}")
+        try:
+            os.replace(path, old)
+            if not expired(old):  # somebody else was faster, so this is theirs
+                os.replace(old, path)
+                return False
+        except OSError:
+            return False
+        discard(old)
+    return False
+
+
+def valid_session(session):
+    return session if isinstance(session, str) and re.fullmatch(r"[\w-]+", session) else None
+
+
+def done_marker(session):
+    """The file that tells done.py this Claude Code chat has delegated work, or None outside a chat."""
+    return LOG_DIR / "done" / session if valid_session(session) else None
+
+
+def resume_from_log(cfg, session):
+    if not valid_session(session):
+        raise UsageError(f"invalid session id: {session!r}")
+    found = None
+    try:
+        with open(LOG_DIR / "delegate.log.jsonl", encoding="utf-8") as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict) and row.get("session") == session:
+                    found = row
+    except FileNotFoundError:
+        pass
+    if found is None:
+        raise UsageError(f"unknown session '{session}'")
+    engine, task_type = found.get("engine"), found.get("task_type")
+    if not isinstance(engine, str) or engine == SUBAGENT or engine not in cfg["engines"]:
+        raise UsageError(f"session '{session}': engine '{engine}' no longer exists")
+    if not isinstance(task_type, str) or task_type not in cfg["routes"]:
+        raise UsageError(f"session '{session}': route '{task_type}' no longer exists")
+    if not cfg["engines"][engine].get("resume_args"):
+        raise UsageError(f"engine '{engine}' has no resume_args for session '{session}'")
+    return found
+
+
+def delete_old_runs(runs):
+    for old in runs.iterdir():
+        try:
+            expired = old.stat().st_mtime < time.time() - KEEP_RUNS_DAYS * 86400
+        except OSError:
+            continue  # another run deleted it first
+        if expired:
+            discard(old)
 
 
 # ---------------------------------------------------------------- working tree
@@ -322,7 +601,8 @@ def git(root, *args, env=None):
     binary = shutil.which("git")
     if not binary:
         return None
-    r = subprocess.run([binary, "-C", str(root), *args], capture_output=True, stdin=subprocess.DEVNULL, env=env)
+    r = subprocess.run([binary, "-C", str(root), *args], capture_output=True, stdin=subprocess.DEVNULL, env=env,
+                       creationflags=NO_WINDOW)
     return r.stdout.decode("utf-8", "replace").strip() if r.returncode == 0 else None
 
 
@@ -400,7 +680,7 @@ def codex_limits(argv):
     )
     with subprocess.Popen(
         argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
-        env=child_env(), start_new_session=os.name != "nt",
+        env=child_env(), start_new_session=os.name != "nt", creationflags=NO_WINDOW,
     ) as proc:
         timer = threading.Timer(20, kill_tree, [proc])
         timer.start()
@@ -436,78 +716,260 @@ def codex_windows(spec, show_reset):
         return []
 
 
-def quota(cfg, engine):
+def pool_of(cfg, engine, model):
+    """The usage pool a model counts against, or None if the engine has one limit for everything."""
+    return next((p for p in cfg["engines"][engine].get("pools", []) if model and re.search(p["model"], model, re.I)), None)
+
+
+def pool_key(engine, pool):
+    return f"{engine}:{pool['name']}" if pool else engine
+
+
+def of_engine(key, engine):
+    """Whether a cooldown belongs to this engine, one of its pools or one of its models."""
+    return key.partition(":")[0] == engine
+
+
+def model_key(engine, model):
+    return f"{engine}:model={model or 'default'}"
+
+
+def ask_quota(cfg, engine):
+    """Run the engine's quota check once. quota() reads the part of a pool from it."""
+    spec = cfg["engines"][engine]
+    if "quota_command" not in spec:
+        return None
+    return codex_windows(spec, stamp) if spec.get("quota_protocol") == "codex_app_server" else probe(cfg, engine, "quota_command")
+
+
+def quota(cfg, engine, answer, pool=None):
     """Return (remaining percent or None, explanation). Anything unclear counts as unknown."""
     spec = cfg["engines"][engine]
     if "quota_command" not in spec:
         return None, "unknown: no quota command"
     if spec.get("quota_protocol") == "codex_app_server":
-        windows = codex_windows(spec, stamp)
-        if not windows:
+        if not answer:
             return None, "unknown: codex did not report its limits"
-        return min(windows)[0], ", ".join(
-            f"{left:g}% left of {length} limit (resets {reset})" for left, length, reset in windows
+        return min(answer)[0], ", ".join(
+            f"{left:g}% left of {length} limit (resets {reset})" for left, length, reset in answer
         )
-    code, out = probe(cfg, engine, "quota_command")
+    code, out = answer
     if code != 0:
         return None, "unknown: quota command " + ("did not finish" if code is None else f"exited {code}")
-    pattern = cfg["engines"][engine].get("quota_row_pattern", "")
+    pattern = (pool or spec).get("quota_row_pattern", "")
     rows = [r for r in out.splitlines() if re.search(pattern, r, re.I) and not re.search(r"\bused\b", r, re.I)]
     left = [float(n) for r in rows for n in re.findall(r"(\d+(?:\.\d+)?)\s*%", r)]
     return (min(left), f"{min(left):g}% left") if left else (None, "unknown: no percentage in quota output")
 
 
-def precheck(cfg, engine):
-    """Return ((status, reason) if the engine must be skipped, else None; quota explanation)."""
-    cooldown = read_cooldowns().get(engine)
-    if cooldown:
-        return ("cooldown", f"cooling down until {stamp(cooldown['until'])}"), "not checked"
-    binary = cfg["engines"][engine]["write"][0]
+def cooling(cooldowns, cfg, engine, model):
+    """Return (status, reason) if a cooldown stops this model. The plain engine name stops all of its models."""
+    until = [cooldowns[k]["until"] for k in {engine, pool_key(engine, pool_of(cfg, engine, model))} if k in cooldowns]
+    if until:
+        return "cooldown", f"cooling down until {stamp(max(until))}"
+    refused = cooldowns.get(model_key(engine, model))
+    if refused:
+        return "model_unavailable", f"this account cannot use the model {model or 'that ' + engine + ' picks'}, next try after {stamp(refused['until'])}"
+    return None
+
+
+def precheck(cfg, engine, models):
+    """Return {model: check}, each ((status, reason) if it must be skipped, else None; quota explanation; remaining percent)."""
+    cooldowns = read_cooldowns()
+    checks = {m: (cooling(cooldowns, cfg, engine, m), "not checked", None) for m in models}
+    open_models = [m for m in checks if not checks[m][0]]
+    if not open_models:
+        return checks
+    binary, skip = cfg["engines"][engine]["write"][0], None
     if not shutil.which(binary):
-        return ("not_installed", f"'{binary}' is not on PATH"), "not checked"
+        skip = "not_installed", f"'{binary}' is not on PATH"
     # A signed-out agy does not fail: it waits a minute for someone to finish a browser login.
-    if probe(cfg, engine, "login_check")[0] not in (0, None):
-        return ("auth", "not signed in"), "not checked"
-    left, note = quota(cfg, engine)
-    minimum = cfg.get(f"{engine}_min_remaining_pct", 0)
-    if left is not None and left < minimum:
-        return ("low_quota", f"{note}, minimum is {minimum}%"), note
-    return None, note
+    elif probe(cfg, engine, "login_check")[0] not in (0, None):
+        skip = "auth", "not signed in"
+    if skip:
+        return {**checks, **{m: (skip, "not checked", None) for m in open_models}}
+    answer, minimum = ask_quota(cfg, engine), cfg.get(f"{engine}_min_remaining_pct", 0)
+    for m in open_models:
+        left, note = quota(cfg, engine, answer, pool_of(cfg, engine, m))
+        low = left is not None and left < minimum
+        checks[m] = ("low_quota", f"{note}, minimum is {minimum}%") if low else None, note, left
+    return checks
+
+
+def check_all(cfg, wanted):
+    """Check {engine: models} at once. Returns {engine: {model: check}}."""
+    with ThreadPoolExecutor(max(len(wanted), 1)) as pool:
+        return dict(zip(wanted, pool.map(lambda engine: precheck(cfg, engine, wanted[engine]), wanted)))
+
+
+def before_subagent(ranks):
+    return ranks[:ranks.index(SUBAGENT)] if SUBAGENT in ranks else ranks
+
+
+def prefer(cfg, ranks, checks):
+    """Move engines that are running low behind the ones with quota to spare. The subagent entry stays where it is."""
+    low = cfg.get("save_below_pct", 0)
+    engines = before_subagent(ranks)
+    saved = [e for e in engines if checks[e][2] is not None and checks[e][2] < low]
+    if all(e in saved or checks[e][0] for e in engines):
+        return ranks  # nothing better is available
+    return [e for e in engines if e not in saved] + saved + ranks[len(engines):]
+
+
+def model_of(engine, argv):
+    """Name the model a command will use, or None if the CLI decides."""
+    named = [value for flag, value in zip(argv, argv[1:]) if flag in ("-m", "--model")]
+    if named or engine != "codex":
+        return named[-1] if named else None
+    try:
+        config = (env_path("CODEX_HOME", "~/.codex") / "config.toml").read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return None
+    found = re.search(r"""^model\s*=\s*["']([^"']+)["']""", re.split(r"^\[", config, maxsplit=1, flags=re.M)[0], re.M)
+    return found and found[1]
+
+
+def command_template(cfg, engine, task_type, requested_model=None, resume=None):
+    """The command for a task with its placeholders still in it."""
+    spec = cfg["engines"][engine]
+    template = spec["read_only" if task_type in cfg["read_only_task_types"] else "write"]
+    if resume and template[-1] == "-":
+        template = template[:-1]
+    template = template + spec.get("task_args", {}).get(task_type, [])
+    if requested_model is not None:
+        flags = ("-m", "--model")
+        template = [a for i, a in enumerate(template) if a not in flags and (i == 0 or template[i - 1] not in flags)]
+        at = len(template) - (template[-1] == "-")
+        template[at:at] = ["--model", requested_model]
+    if resume:
+        if template[-1] == "-":
+            template = template[:-1]
+        template += spec["resume_args"]
+    return template
 
 
 # ---------------------------------------------------------------- commands
 
 
-def delegate(cfg, task_type, prompt, cwd, allow_dirty):
+def delegate(cfg, task_type, prompt, cwd, allow_dirty, title, only_engine=None, requested_model=None, resume=None, bench=False, titled=False):
+    """Run a task. titled says that the title was given and is not the start of the prompt."""
     read_only = task_type in cfg["read_only_task_types"]
     root = git(cwd, "rev-parse", "--show-toplevel")
+    if not resume:
+        prefs = load_preferences(cfg, Path(root or cwd).name)
+        if prefs:
+            trimmed = prompt.rstrip("\r\n")
+            prompt = (
+                f"{trimmed}\n\n"
+                f"How the user likes things. Follow it where it applies, the task above wins if they conflict:\n{prefs}"
+            )
     attempts, stashes, warnings = [], [], []
+    parent = valid_session(os.environ.get("CLAUDE_CODE_SESSION_ID"))
 
-    def record(engine, status, reason, duration=0.0, output_path=None):
-        attempts.append({"engine": engine, "status": status, "reason": reason, "duration_s": round(duration, 1)})
-        log_attempt(task_type, cwd, attempts[-1], output_path)
+    def record(engine, status, reason, duration=0.0, output_path=None, model=None, session=None, continued=False):
+        elapsed = max(round(duration, 1), 0.1) if duration > 0 else 0.0
+        attempts.append({"engine": engine, "status": status, "reason": reason, "duration_s": elapsed})
+        if continued:
+            attempts[-1]["continued"] = True
+        log_attempt(task_type, cwd, title, model or requested_model, attempts[-1], output_path,
+                    parent, session or resume, bool(resume), bench, titled)
         if status == "auth":
             login = cfg["engines"][engine].get("login_command", f"the {engine} login command")
             warnings.append(f"{engine} is not logged in: run `{login}` in a terminal")
 
-    def failure(reason):
+    def failure(reason, **more):
+        if resume:
+            reason += "; start again with a complete prompt and without --resume"
         return ALL_FAILED, {
-            "engine_used": None, "fallback_triggered": len(attempts) > 1, "attempts": attempts, "reason": reason,
-            "output": "", "output_path": None, "files_changed": "", "stash_refs": stashes, "warnings": warnings,
+            "engine_used": None, "fallback_triggered": several_engines(), "attempts": attempts, "reason": reason,
+            "output": "", "output_path": None, "files_changed": "", "stash_refs": stashes, "warnings": warnings, **more,
         }
+
+    def several_engines():
+        return len({a["engine"] for a in attempts}) > 1
+
+    def attempt(engine, text, session, continued=False):
+        """Run the engine once and log it. Returns (status, reason, answer, output file, session, command that hangs)."""
+        stall = cfg["engines"][engine].get("stall_seconds", STALL_SECONDS)
+        template = command_template(cfg, engine, task_type, requested_model, session)
+        model, started = model_of(engine, template), time.time()
+        runs, active = LOG_DIR / "runs", LOG_DIR / "active"
+        for folder in (runs, active):
+            folder.mkdir(parents=True, exist_ok=True)
+        run_id = f"{datetime.now():%Y%m%d-%H%M%S-%f}-{os.getpid()}-{engine}"
+        stream, live = runs / f"{run_id}.jsonl", active / f"{run_id}.json"
+        live.write_text(json.dumps({
+            "id": run_id, "engine": engine, "model": model, "task_type": task_type, "title": title, "titled": titled, "cwd": str(cwd),
+            "pid": os.getpid(), "started": started, "deadline": started + cfg["timeout_seconds"] + 60,
+            "stream": str(stream), "parent": parent,
+        }), encoding="utf-8")
+        with tempfile.TemporaryDirectory(prefix="orch-") as tmp:
+            outfile = Path(tmp) / "answer.txt"
+            values = {"prompt": text, "cwd": str(cwd), "outfile": str(outfile), "session": session}
+            on_stdin = not any("{prompt}" in a for a in template)
+            try:
+                argv = build_argv(template, shutil.which(template[0]), values)
+                code, out, err = run(argv, cwd, cfg["timeout_seconds"], text if on_stdin else None, stream, stall)
+            except (OSError, ValueError) as e:
+                reason = f"could not start: {e}"
+                record(engine, "other_error", reason, model=model, session=session, continued=continued)
+                return "other_error", reason, "", None, session, ""
+            finally:
+                discard(live)
+            answer_text = None
+            if any("{outfile}" in a for a in template):
+                answer_text = outfile.read_text(encoding="utf-8", errors="replace") if outfile.exists() else ""
+        duration = max(time.time() - started, 0.1)
+
+        failed, answer, error, named = read_result(code, out, err, answer_text)
+        session, command = named or session, open_command(out)
+        status, reason = classify(cfg, code, failed, answer, error, stall, command)
+        delete_old_runs(runs)
+        delete_old_runs(active)
+        output_path = runs / f"{run_id}.txt"
+        output_path.write_text(
+            f"# exit code: {code}\n# answer\n{answer}\n\n# stdout\n{out}\n\n# stderr\n{err}\n", encoding="utf-8"
+        )
+        discard(stream)
+        if status in ("rate_limit", "model_unavailable"):
+            if status == "rate_limit":
+                key = pool_key(engine, pool_of(cfg, engine, model))
+                until = reset_time(error, time.time()) or time.time() + cfg["cooldown_minutes"] * 60
+                told = f"cooldown until {stamp(until)}: {reason}"
+            else:
+                key, until = model_key(engine, model), time.time() + MODEL_COOLDOWN_HOURS * 3600
+                told = f"skipped until {stamp(until)}: {reason}"
+            write_cooldowns({**read_cooldowns(), key: {"until": until, "expires": stamp(until), "reason": reason}})
+            reason = told
+        record(engine, status, reason, duration, str(output_path), model, session, continued)
+        return status, reason, answer, output_path, session, command
 
     if not root and not read_only:
         warnings.append("not a git repository: partial edits cannot be stashed")
 
-    for engine in cfg["routes"][task_type]:
+    ranks = [only_engine] if only_engine else cfg["routes"][task_type]
+    models = {e: model_of(e, command_template(cfg, e, task_type, requested_model, resume)) for e in before_subagent(ranks)}
+    checks = {e: found[models[e]] for e, found in check_all(cfg, {e: [m] for e, m in models.items()}).items()}
+    order = prefer(cfg, ranks, checks)
+    first = "first choice for this task type"
+    if only_engine:
+        first = "resuming conversation" if resume else "engine selected explicitly"
+    elif order != ranks:
+        first = "chosen to save quota on: " + ", ".join(e for e in checks if order.index(e) > list(checks).index(e))
+
+    may_continue = True
+    for engine in order:
         tried = ", ".join(f"{a['engine']} {a['status']}" for a in attempts)
-        why = f"fell back after: {tried}" if tried else "first choice for this task type"
+        why = f"fell back after: {tried}" if tried else first
         if engine == SUBAGENT:
+            handed = {"engine": SUBAGENT, "status": "handed_over", "reason": why, "duration_s": 0.0}
+            log_attempt(task_type, cwd, title, None, handed, None, parent, bench=bench, titled=titled)
             return DELEGATE, {
                 "delegate_to": SUBAGENT, "task_type": task_type, "reason": why, "attempts": attempts,
                 "stash_refs": stashes, "warnings": warnings,
             }
-        skip, _ = precheck(cfg, engine)
+        # An earlier engine may have run for a long time, so its fallback needs a fresh check.
+        skip = (precheck(cfg, engine, [models[engine]])[models[engine]] if any(a["duration_s"] for a in attempts) else checks[engine])[0]
         if skip:
             record(engine, *skip)
             continue
@@ -516,63 +978,43 @@ def delegate(cfg, task_type, prompt, cwd, allow_dirty):
         if root and not read_only and not clean and not allow_dirty:
             raise UsageError(f"{root} has uncommitted changes; commit or stash them, or pass --allow-dirty")
         head, before = root and git(root, "rev-parse", "HEAD"), snapshot(root, cwd)
-        spec = cfg["engines"][engine]
-        template = spec["read_only" if read_only else "write"] + spec.get("task_args", {}).get(task_type, [])
-        started = time.time()
-        with tempfile.TemporaryDirectory(prefix="orch-") as tmp:
-            outfile = Path(tmp) / "answer.txt"
-            values = {"prompt": prompt, "cwd": str(cwd), "outfile": str(outfile)}
-            on_stdin = not any("{prompt}" in a for a in template)
-            try:
-                argv = build_argv(template, shutil.which(template[0]), values)
-                code, out, err = run(argv, cwd, cfg["timeout_seconds"], prompt if on_stdin else None)
-            except (OSError, ValueError) as e:
-                record(engine, "other_error", f"could not start: {e}")
-                continue
-            answer_text = None
-            if any("{outfile}" in a for a in template):
-                answer_text = outfile.read_text(encoding="utf-8", errors="replace") if outfile.exists() else ""
-        duration = time.time() - started
-
-        failed, answer, error = read_result(code, out, err, answer_text)
-        status, reason = classify(cfg, code, failed, answer, error)
-        runs = LOG_DIR / "runs"
-        runs.mkdir(parents=True, exist_ok=True)
-        for old in runs.glob("*.txt"):
-            if old.stat().st_mtime < time.time() - KEEP_RUNS_DAYS * 86400:
-                old.unlink()
-        output_path = runs / f"{datetime.now():%Y%m%d-%H%M%S-%f}-{engine}.txt"
-        output_path.write_text(
-            f"# exit code: {code}\n# answer\n{answer}\n\n# stdout\n{out}\n\n# stderr\n{err}\n", encoding="utf-8"
-        )
-        if status == "rate_limit":
-            until = reset_time(error, time.time()) or time.time() + cfg["cooldown_minutes"] * 60
-            write_cooldowns({**read_cooldowns(), engine: {"until": until, "expires": stamp(until), "reason": reason}})
-            reason = f"cooldown until {stamp(until)}: {reason}"
-        record(engine, status, reason, duration, str(output_path))
+        status, reason, answer, output_path, session, command = attempt(engine, prompt, resume)
+        if output_path is None:
+            continue  # it could not start
+        moved = root and git(root, "rev-parse", "HEAD") != head
+        if status in ("timeout", "stalled", "denied") and session and may_continue and not moved and "resume_args" in cfg["engines"][engine]:
+            may_continue = False
+            again = attempt(engine, continuation(status, reason, command), session, True)
+            status, reason, answer, output_path, session, command = (*again[:3], again[3] or output_path, *again[4:])
 
         changes = describe_changes(root, before, snapshot(root, cwd))
+        if read_only and changes:
+            warnings.append("files in the project changed during this read-only task, check whether that was you")
         if status == "success":
             limit = int(cfg["max_output_chars"])
             note = f"\n[truncated, full output in {output_path}]" if len(answer) > limit else ""
             return OK, {
-                "engine_used": engine, "fallback_triggered": len(attempts) > 1, "attempts": attempts, "reason": why,
+                "engine_used": engine, "fallback_triggered": several_engines(), "attempts": attempts, "reason": why,
                 "output": answer[:limit] + note, "output_path": str(output_path), "files_changed": changes,
-                "stash_refs": stashes, "warnings": warnings,
+                "stash_refs": stashes, "warnings": warnings, "session": session,
             }
+        partial = {} if read_only or not changes else {"partial": True, **({"session": session} if session else {})}
         if root and git(root, "rev-parse", "HEAD") != head:
-            return failure(f"{engine} failed after moving HEAD from {head}; inspect {root} before continuing")
+            return failure(f"{engine} failed after moving HEAD from {head}; inspect {root} before continuing", **partial)
         if clean and not read_only:
             if git(root, "status", "--porcelain") == "":
                 continue
-            message = f"orchestrator: partial {engine} {stamp()}"
+            message = f"orchestrator: partial {engine} {output_path.stem}"
             git(root, "stash", "push", "-u", "-m", message)
             if git(root, "status", "--porcelain") != "":
-                return failure(f"{engine} left partial edits in {root} that could not be stashed")
-            stashes.append({"commit": git(root, "rev-parse", "stash@{0}"), "message": message})
+                return failure(f"{engine} left partial edits in {root} that could not be stashed", **partial)
+            # Worktrees share one stash list, so the newest entry may belong to another run.
+            listed = (git(root, "stash", "list", "--format=%H %gs") or "").splitlines()
+            commit = next((line.split()[0] for line in listed if line.endswith(message)), None)
+            stashes.append({"commit": commit, "message": message})
         elif changes:
             # These may be the user's own edits, so leave them alone. Outside git there is no stash at all.
-            return failure(f"{engine} failed and may have left partial edits in {cwd}, so no other engine ran: {changes}")
+            return failure(f"{engine} failed and may have left partial edits in {cwd}, so no other engine ran: {changes}", **partial)
     return failure("all engines failed or were skipped")
 
 
@@ -593,19 +1035,25 @@ def routed_engines(cfg):
 
 
 def dry_run(cfg, task_type):
-    checks = {engine: precheck(cfg, engine) for engine in routed_engines(cfg)}
-    cooling = read_cooldowns()
+    tasks = [task_type] if task_type else list(cfg["routes"])
+    models = {(e, t): model_of(e, command_template(cfg, e, t)) for t in cfg["routes"] for e in cfg["routes"][t] if e != SUBAGENT}
+    found = check_all(cfg, {e: list(dict.fromkeys(m for (name, _), m in models.items() if name == e)) for e in routed_engines(cfg)})
+    cooldowns = read_cooldowns()
     engines = {}
-    for engine, (skip, note) in checks.items():
+    for engine, by_model in found.items():
         binary = cfg["engines"][engine]["write"][0]
+        notes = {pool_key(engine, pool_of(cfg, engine, m)): note for m, (_, note, _) in by_model.items()}
+        until = [c["until"] for key, c in cooldowns.items() if of_engine(key, engine)]
         engines[engine] = {
-            "available": skip is None, "path": shutil.which(binary), "version": version(binary), "quota": note,
-            "cooldown_until": stamp(cooling[engine]["until"]) if engine in cooling else None,
+            "available": any(skip is None for skip, _, _ in by_model.values()), "path": shutil.which(binary), "version": version(binary),
+            "quota": next(iter(notes.values())) if len(notes) == 1 else notes,
+            "cooldown_until": stamp(max(until)) if until else None,
         }
     routes = {}
-    for task in [task_type] if task_type else cfg["routes"]:
+    for task in tasks:
+        checks = {e: found[e][models[e, task]] for e in cfg["routes"][task] if e != SUBAGENT}
         chosen, why = None, []
-        for engine in cfg["routes"][task]:
+        for engine in prefer(cfg, cfg["routes"][task], checks):
             skip = None if engine == SUBAGENT else checks[engine][0]
             if not skip:
                 chosen = engine
@@ -618,16 +1066,66 @@ def dry_run(cfg, task_type):
     return {"config": str(ROUTES), "engines": engines, "routes": routes}
 
 
-def status_report(cfg):
+def read_log_rows():
+    rows = []
     try:
-        recent = (LOG_DIR / "delegate.log.jsonl").read_text(encoding="utf-8").splitlines()[-5:]
+        with open(LOG_DIR / "delegate.log.jsonl", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict):
+                    rows.append(row)
     except OSError:
-        recent = []
+        pass
+    return rows
+
+
+def track_record(rows):
+    buckets = {}
+    for row in rows:
+        if row.get("bench"):
+            continue
+        engine, task = row.get("engine"), row.get("task_type")
+        duration = row.get("duration_s")
+        if not isinstance(engine, str) or not engine or not isinstance(task, str) or not task:
+            continue
+        if isinstance(duration, bool) or not isinstance(duration, (int, float)) or duration <= 0:
+            continue
+        stats = buckets.setdefault(engine, {}).setdefault(task, {"runs": 0, "failures": 0, "corrections": 0, "durations": []})
+        stats["runs"] += 1
+        if row.get("status") != "success":
+            stats["failures"] += 1
+        if row.get("resumed"):
+            stats["corrections"] += 1
+        stats["durations"].append(float(duration))
+    return {
+        engine: {
+            task: {
+                "runs": s["runs"],
+                "failures": s["failures"],
+                "corrections": s["corrections"],
+                "median_duration_s": round(statistics.median(s["durations"]), 1),
+            }
+            for task, s in tasks.items()
+        }
+        for engine, tasks in buckets.items()
+    }
+
+
+def status_report(cfg):
+    rows = read_log_rows()
     installed = {name: bool(shutil.which(cfg["engines"][name]["write"][0])) for name in routed_engines(cfg)}
+    left = {}
+    for name in filter(installed.get, installed):
+        answer = ask_quota(cfg, name)
+        for pool in cfg["engines"][name].get("pools") or [None]:
+            left[pool_key(name, pool)] = quota(cfg, name, answer, pool)[1]
     return {
         "config": str(ROUTES), "cooldown_file": str(COOLDOWNS), "log_dir": str(LOG_DIR),
-        "installed": installed, "quota": {name: quota(cfg, name)[1] for name, found in installed.items() if found},
-        "cooldowns": read_cooldowns(), "recent_attempts": [json.loads(line) for line in recent],
+        "installed": installed, "quota": left,
+        "cooldowns": read_cooldowns(), "track_record": track_record(rows), "recent_attempts": rows[-5:],
     }
 
 
@@ -645,7 +1143,7 @@ def claude_windows():
     try:
         # From the home directory, so a project's own hooks and settings do not run.
         # Safe mode, because a user's own skill named "usage" would turn this into a billed prompt.
-        out = run([shutil.which("claude"), "--safe-mode", "-p", "/usage"], Path.home(), 60)[1]
+        out = run([shutil.which("claude"), "--safe-mode", "--no-session-persistence", "-p", "/usage"], Path.home(), 60)[1]
     except OSError:
         return []
     rows = re.findall(r"^Current (session|week)(?: \((.+?)\))?: ([\d.]+)% used(?:.*? resets ([^(\r\n]+))?", out, re.M)
@@ -653,6 +1151,23 @@ def claude_windows():
         (100 - float(used), "5h" if kind == "session" else "week" if model in ("", "all models") else model, reset.strip())
         for kind, model, used, reset in rows
     ]
+
+
+def quota_rows(text):
+    """Turn the tab-separated rows of `agy usage` into the same rows as codex_windows()."""
+    rows = []
+    for line in text.splitlines():
+        cells = [cell.strip() for cell in line.split("\t")]
+        if len(cells) < 3 or not re.fullmatch(r"[\d.]+%", cells[2]):
+            continue
+        group = re.sub(r"\s*models$", "", cells[0], flags=re.I)
+        length = "week" if "week" in cells[1].lower() else "5h" if "five hour" in cells[1].lower() else cells[1]
+        try:
+            reset = short_date(datetime.fromisoformat(cells[3].replace("Z", "+00:00")).timestamp())
+        except (IndexError, ValueError):
+            reset = ""
+        rows.append((float(cells[2][:-1]), f"{group} {length}", reset))
+    return sorted(rows, key=lambda row: (row[1].rsplit(" ", 1)[0] != "Gemini", row[1].rsplit(" ", 1)[0], row[1]))
 
 
 def account_usage(cfg, name):
@@ -669,18 +1184,23 @@ def account_usage(cfg, name):
         lines = [(left, "week" if length == "7d" else length, reset) for left, length, reset in codex_windows(spec, short_date)]
     else:
         code, out = probe(cfg, name, "quota_command")
-        lines = [line.rstrip() for line in out.splitlines() if line.strip()] if code == 0 else []
+        lines = quota_rows(out) or [line.rstrip() for line in out.splitlines() if line.strip()] if code == 0 else []
     return lines or [f"could not read usage - if you are signed out, run: {login}"]
 
 
+def account_names(cfg):
+    names = dict.fromkeys(["claude", *cfg["engines"]])
+    return {name: {"claude": "Claude", "codex": "Codex", "agy": "Antigravity"}.get(name, name) for name in names}
+
+
 def usage_report(cfg):
-    accounts = list(dict.fromkeys(["claude", *cfg["engines"]]))
-    with ThreadPoolExecutor(len(accounts)) as pool:
-        usage = list(pool.map(lambda name: account_usage(cfg, name), accounts))
-    width = max((len(line[1]) for lines in usage for line in lines if isinstance(line, tuple)), default=0)
+    names = account_names(cfg)
+    with ThreadPoolExecutor(len(names)) as pool:
+        accounts = list(zip(names.values(), pool.map(lambda name: account_usage(cfg, name), names)))
+    width = max((len(line[1]) for _, lines in accounts for line in lines if isinstance(line, tuple)), default=0)
     blocks = []
-    for name, lines in zip(accounts, usage):
-        block = [{"claude": "Claude", "codex": "Codex", "agy": "Antigravity"}.get(name, name)]
+    for name, lines in accounts:
+        block = [name]
         for line in lines:
             if isinstance(line, tuple):
                 left, label, reset = line
@@ -694,7 +1214,7 @@ def usage_report(cfg):
 def clear_cooldown(cfg, engine):
     if engine != "all" and engine not in cfg["engines"]:
         raise UsageError(f"unknown engine '{engine}', expected one of: all, {', '.join(cfg['engines'])}")
-    write_cooldowns({k: v for k, v in read_cooldowns().items() if engine != "all" and k != engine})
+    write_cooldowns({k: v for k, v in read_cooldowns().items() if engine != "all" and not of_engine(k, engine)})
     return {"cleared": engine, "cooldowns": read_cooldowns()}
 
 
@@ -726,7 +1246,11 @@ def main(argv=None):
     source = p.add_mutually_exclusive_group()
     source.add_argument("--prompt")
     source.add_argument("--prompt-file")
-    p.add_argument("--cwd", default=".", help="project directory (default: current)")
+    p.add_argument("--title", help="a few words on the task for the dashboard (default: first line of the prompt)")
+    p.add_argument("--cwd", help="project directory (default: current)")
+    p.add_argument("--resume", metavar="SESSION_ID", help="continue a conversation from the log")
+    p.add_argument("--engine", help="use only this engine, without fallback")
+    p.add_argument("--model", help="model to use with --engine")
     p.add_argument("--allow-dirty", action="store_true", help="run a write task although the git tree has changes")
     p.add_argument("--dry-run", action="store_true", help="show which engine would be used, without model calls")
     p.add_argument("--status", action="store_true", help="show remaining quota, cooldowns and recent attempts")
@@ -740,6 +1264,14 @@ def main(argv=None):
             import selftest
             return selftest.main()
         cfg = load_config()
+        if args.resume is not None and any(v is not None for v in (args.task_type, args.cwd, args.engine, args.model)):
+            raise UsageError("--resume cannot be combined with --task-type, --cwd, --engine or --model")
+        if args.model is not None and args.engine is None:
+            raise UsageError("--model requires --engine")
+        if args.engine is not None and (args.engine == SUBAGENT or args.engine not in cfg["engines"]):
+            raise UsageError(f"unknown engine '{args.engine}', expected one of: {', '.join(cfg['engines'])}")
+        if (args.resume is not None or args.engine is not None) and (args.usage or args.status or args.dry_run or args.clear_cooldown):
+            raise UsageError("--resume and --engine are only for running a task")
         if args.task_type and args.task_type not in cfg["routes"]:
             raise UsageError(f"unknown task type '{args.task_type}', expected one of: {', '.join(cfg['routes'])}")
         if args.usage:
@@ -752,18 +1284,37 @@ def main(argv=None):
         elif args.dry_run:
             result = dry_run(cfg, args.task_type)
         else:
+            if args.resume is not None:
+                row = resume_from_log(cfg, args.resume)
+                args.engine, args.task_type, args.cwd, args.model = (
+                    row["engine"], row["task_type"], row.get("cwd"), row.get("model"),
+                )
+                if not isinstance(args.cwd, str) or not args.cwd:
+                    raise UsageError(f"session '{args.resume}' has no project directory in the log")
+                if args.model is not None and not isinstance(args.model, str):
+                    raise UsageError(f"session '{args.resume}' has an invalid model in the log")
             if not args.task_type:
                 raise UsageError("--task-type is required")
-            cwd = Path(args.cwd).expanduser().resolve()
+            cwd = Path(args.cwd if args.cwd is not None else ".").expanduser().resolve()
             if not cwd.is_dir():
                 raise UsageError(f"--cwd is not a directory: {cwd}")
             prompt, marker = read_prompt(args), None
+            import memory
+            low = memory.short_of(memory.free()) is not None
+            title = ((args.title or "").strip() or prompt.strip()).splitlines()[0][:120]
             if args.task_type not in cfg["read_only_task_types"]:
                 marker = claim(git(cwd, "rev-parse", "--show-toplevel") or cwd)
             try:
-                code, result = delegate(cfg, args.task_type, prompt, cwd, args.allow_dirty)
+                code, result = delegate(cfg, args.task_type, prompt, cwd, args.allow_dirty, title,
+                                        args.engine, args.model, args.resume, titled=bool((args.title or "").strip()))
+                done = done_marker(os.environ.get("CLAUDE_CODE_SESSION_ID"))
+                if done:
+                    done.parent.mkdir(exist_ok=True)
+                    done.touch()
             except UsageError as e:
                 code, result = USAGE, {"error": str(e)}
+            if low:
+                result["memory_low"] = True  # the chat should start nothing else in parallel
             # Not in a finally block: after a kill or a crash the marker has to stay.
             if marker:
                 marker.unlink(missing_ok=True)

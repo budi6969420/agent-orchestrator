@@ -3,15 +3,21 @@
   "cooldown_minutes": 60,
   "agy_min_remaining_pct": 10,
   "codex_min_remaining_pct": 5,
-  "timeout_seconds": 540,
+  "save_below_pct": 25,
+  "timeout_seconds": 1500,
   "max_output_chars": 6000,
+  "memory": { "min_free_gb": 1.2, "min_commit_gb": 2.5 },
+  "phone": { "model": "claude-sonnet-5-6", "effort": "low" },
+  "preferences_files": ["~/.claude/orchestrator/taste.md"],
   "routes": {
-    "architecture_or_multifile": ["claude_subagent", "codex", "agy"],
+    "architecture_or_multifile": ["codex", "agy", "claude_subagent"],
     "fast_boilerplate_or_small_edit": ["agy", "codex", "claude_subagent"],
     "windows_or_test_and_debug": ["codex", "agy", "claude_subagent"],
-    "code_review_second_opinion": ["codex", "agy", "claude_subagent"]
+    "code_review_second_opinion": ["codex", "agy", "claude_subagent"],
+    "audio_listening": ["agy"],
+    "browser_or_apps": ["agy"]
   },
-  "read_only_task_types": ["code_review_second_opinion"],
+  "read_only_task_types": ["code_review_second_opinion", "audio_listening"],
   "rate_limit_patterns": [
     "rate limit", "rate_limit", "quota", "429", "limit reached", "limit exceeded",
     "too many requests", "resource_exhausted", "usage limit"
@@ -19,6 +25,7 @@
   "auth_error_patterns": [
     "not logged in", "unauthorized", "401", "login required", "authenticate", "authentication required"
   ],
+  "model_error_patterns": ["model is not supported when using"],
   "engines": {
     "codex": {
       "write": [
@@ -29,6 +36,7 @@
         "codex", "exec", "--json", "--skip-git-repo-check", "--disable", "plugins", "--sandbox", "read-only",
         "-C", "{cwd}", "--output-last-message", "{outfile}", "-"
       ],
+      "resume_args": ["resume", "{session}", "-"],
       "login_command": "codex login",
       "quota_command": ["codex", "app-server"],
       "quota_protocol": "codex_app_server",
@@ -37,12 +45,31 @@
       }
     },
     "agy": {
-      "write": ["agy", "-p", "{prompt}", "--output-format", "json", "--mode", "accept-edits", "--no-server"],
-      "read_only": ["agy", "-p", "{prompt}", "--output-format", "json", "--mode", "plan", "--no-server"],
+      "write": [
+        "agy", "-p", "{prompt}", "--output-format", "stream-json", "--no-server", "--sandbox", "--mode", "auto"
+      ],
+      "read_only": [
+        "agy", "-p", "{prompt}", "--output-format", "stream-json", "--no-server", "--sandbox", "--mode", "plan",
+        "--settings",
+        "{\"permissions\":{\"allow\":[\"command(git status)\",\"command(git diff)\",\"command(git log)\",\"command(git show)\",\"command(git ls-files)\",\"command(git ls-tree)\",\"command(git grep)\",\"command(git blame)\",\"command(git rev-parse)\",\"command(git merge-base)\",\"command(regex:git (status|diff|log|show|ls-files|ls-tree|grep|blame|rev-parse|merge-base)( [^;&|<>`$()\\\\r\\\\n]*)?)\"],\"deny\":[\"command(regex:git .*--output.*)\"]}}"
+      ],
+      "task_args": {
+        "architecture_or_multifile": ["--model", "gemini-4-carbon-high"],
+        "fast_boilerplate_or_small_edit": ["--model", "gemini-4-hydrogen-medium"],
+        "windows_or_test_and_debug": ["--model", "gemini-4-neon-high"],
+        "code_review_second_opinion": ["--model", "gemini-4-neon-high"],
+        "audio_listening": ["--model", "gemini-4-neon-high"],
+        "browser_or_apps": ["--model", "gemini-4-hydrogen-medium"]
+      },
+      "resume_args": ["--conversation", "{session}"],
       "login_command": "agy login",
       "login_check": ["agy", "login", "--status"],
       "quota_command": ["agy", "usage"],
-      "quota_row_pattern": "gemini"
+      "quota_row_pattern": "gemini",
+      "pools": [
+        { "name": "gemini", "model": "gemini", "quota_row_pattern": "gemini" },
+        { "name": "claude-gpt", "model": "claude|gpt", "quota_row_pattern": "claude|gpt" }
+      ]
     }
   }
 }
