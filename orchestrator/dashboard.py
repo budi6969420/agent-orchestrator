@@ -348,7 +348,8 @@ def run_file(name):
 
 def naming(run):
     """What share.py needs to know before it may show the title. Older entries do not say, so they count as the prompt."""
-    return {"task_type": run.get("task_type"), "titled": run.get("titled") is True}
+    return {"task_type": run.get("task_type"), "titled": run.get("titled") is True,
+            "own_copy": bool(run.get("copy_id") or run.get("own_copy"))}
 
 
 FOREVER = 1e12
@@ -522,6 +523,7 @@ def history():
     rows = []
     for line in tail(d.LOG_DIR / "delegate.log.jsonl")[::-1]:
         row = {k: line.get(k) for k in ("time", "engine", "model", "title", "titled", "task_type", "cwd", "status", "reason", "duration_s", "parent", "session", "task")}
+        row["own_copy"] = bool(line.get("copy_id"))
         try:
             row["end"] = datetime.fromisoformat(row["time"]).timestamp()
             row["start"] = row["end"] - row["duration_s"]
@@ -897,7 +899,7 @@ def stop_run(data):
                    "duration_s": round(max(time.time() - started, 0.1), 1)}
         model = run.get("model") or activity(run_file(run["stream"]) or "")[1]
         d.log_attempt(run.get("task_type"), run["cwd"], run["title"], model, attempt, run["stream"], run.get("parent"),
-                      session_of(run["stream"]), titled=run.get("titled") is True, task=run.get("task"))
+                      session_of(run["stream"]), titled=run.get("titled") is True, task=run.get("task"), copy_id=run.get("copy_id"))
     d.discard(live)  # the marker in running/ stays, as after any kill: the next run must not take half-finished edits for the user's
     return {}
 

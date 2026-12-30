@@ -621,9 +621,13 @@ function startedBy(run) {
   return parent ? "Started by " + parent.title : "";
 }
 
+function copyNote(run) {
+  return run.own_copy ? ", own copy" : "";
+}
+
 function showTip(bar, run) {
   const tip = $("tip"), box = bar.getBoundingClientRect(), where = run.cwd ? folder(run.cwd) : "", by = startedBy(run);
-  tip.replaceChildren(el("b", "", length((run.end || now()) - run.start)), el("div", "", run.title),
+  tip.replaceChildren(el("b", "", length((run.end || now()) - run.start)), el("div", "", run.title + copyNote(run)),
     el("div", "", [where, clockTime(run.start) + (run.end ? "" : ", still working")].filter(Boolean).join(", ")));
   if (by) tip.append(el("div", "", by));
   tip.hidden = false;
@@ -694,7 +698,7 @@ function placeRuns() {
       bar.style.width = ((r.end || end) - from) / HOUR * 100 + "%";
       bar.style.top = top + r.row * step + "px";
       bar.setAttribute("role", "img");
-      bar.setAttribute("aria-label", [LANES[engine], r.title, length((r.end || end) - r.start), startedBy(r)].filter(Boolean).join(", "));
+      bar.setAttribute("aria-label", [LANES[engine], r.title + copyNote(r), length((r.end || end) - r.start), startedBy(r)].filter(Boolean).join(", "));
     });
   }
   highlightRuns();
@@ -817,7 +821,7 @@ function updateAgent(button, a, parent) {
   button.classList.toggle("ended", hasEnded(a));
   button.classList.toggle("failed", a.state === "failed" && a.status !== "stopped");
   setText(button.querySelector(".title"), a.title);
-  const model = modelName(a.model, a.engine);
+  const model = modelName(a.model, a.engine) + copyNote(a);
   setText(button.querySelector(".model"), a.kind === "subagent" ? "Subagent, " + model
     : parent && cwdKey(parent.cwd) === cwdKey(a.cwd) ? model : folder(a.cwd) + ", " + model);
   const [clock, cost, usual] = button.querySelector(".time").children;
@@ -1201,7 +1205,7 @@ function showAgent(a) {
   setText($("agent-title"), a.title);
   setText($("agent-project"), a.cwd ? folder(a.cwd) : "Unknown");
   setText($("agent-path"), a.cwd === folder(a.cwd) ? "" : a.cwd);
-  setText($("agent-model"), (a.kind === "subagent" ? "Subagent, " : "") + modelName(a.model, a.engine));
+  setText($("agent-model"), (a.kind === "subagent" ? "Subagent, " : "") + modelName(a.model, a.engine) + copyNote(a));
   const clock = $("agent-clock"), usual = panel.querySelector(".usual");
   setText($("agent-state"), ended ? endText(a, true) : a.state === "working" ? "Working, " : "Waiting, ");
   if (ended) {

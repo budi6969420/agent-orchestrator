@@ -80,7 +80,19 @@ if mode == "429": error, code = "HTTP 429", 1
 if mode == "auth": error, code = "401 Unauthorized", 1
 if mode == "envelope_error": error = "RESOURCE_EXHAUSTED"
 if mode in ("empty", "denied"): answer = ""
-if mode == "write": pathlib.Path("new.txt").write_text("new")
+if mode == "wait_write":
+    end = time.time() + 20
+    while time.time() < end and not pathlib.Path(__file__).with_name("second").exists(): time.sleep(0.1)
+if mode in ("write", "wait_write"): pathlib.Path("new.txt").write_text("new")
+if mode == "copy":
+    p = pathlib.Path
+    assert "unfinished work" in prompt and "ignored files" in prompt
+    assert p("a.txt").read_text() == "unstaged" and p("started.txt").is_file()
+    assert not p(".env").exists() and not p("node_modules").exists()
+    p("a.txt").unlink()
+    p("neu ä.txt").write_bytes(b"new\r\n")
+    p("data.bin").write_bytes(b"\x00\xff\x01")
+    p("lines.txt").write_bytes(b"one\r\ntwo\r\nthree\r\nlast\r\n")
 if mode == "bench": pathlib.Path("saw_hidden.txt").write_text(str(pathlib.Path("check_task.py").exists()))
 if mode == "partial":
     pathlib.Path("partial.txt").write_text("half")
@@ -1152,7 +1164,7 @@ def network_page_only_shows(s):
     run_file.write_text(json.dumps({"type": "item.started", "item": {"type": "command_execution", "command": "deploy --password hunter2"}}))
     (active / "r.json").write_text(json.dumps({
         "id": "r", "engine": "codex", "model": "m", "task_type": WRITE, "titled": True, "title": f"Look at {s.tmp / 'secret-place' / 'shop'} and /etc/secret-place/x", "pid": os.getpid(),
-        "cwd": str(s.tmp / "secret-place" / "shop"), "started": time.time(), "deadline": time.time() + 99, "stream": str(run_file), "parent": "chat-1"}))
+        "cwd": str(s.tmp / "secret-place" / "shop"), "copy_id": "hunter2", "started": time.time(), "deadline": time.time() + 99, "stream": str(run_file), "parent": "chat-1"}))
     (active / "r.unchanged").touch()
     (s.logs / "delegate.log.jsonl").write_text(json.dumps({
         "time": d.stamp(), "engine": "agy", "title": "Broken hunter2", "task_type": WRITE, "status": "other_error", "duration_s": 5, "parent": "chat-1",
@@ -1189,6 +1201,7 @@ def network_page_only_shows(s):
         assert code == 200 and "secret-place" not in text and "hunter2" not in text and "deploy" not in text, text
         assert {a["title"]: a["steps"] for a in state["agents"]} == {"chat-1": ["Working"], "Look at": ["Running a command"], "Tests and debugging": []}, state
         assert [a["title"] for a in state["agents"] if a["unchanged"]] == ["Look at"], state
+        assert all([(a["id"], a["cwd"]) for a in state[key] if a.get("own_copy")] == [("r", "shop")] for key in ("agents", "runs")), state
         assert all("reason" not in a for a in state["agents"]) and "asking" not in state
 
         before = (s.logs / "share.json").read_bytes()
@@ -1730,6 +1743,7 @@ with cost.closing(cost.connect()) as db:
 
 def a_damaged_record_is_counted_anew(s):
     count_costs(s, r"""
+import subprocess
 write(chats / "chat.jsonl", *(said(str(n), 1) for n in range(300)))
 cost.update()
 assert total() == 30000
@@ -1745,6 +1759,15 @@ for n, damage in enumerate((b"this is not a database " * 200, None), 1):
         with open(cost.RECORD, "r+b") as f:
             f.seek(4096)
             f.write(b"\xff" * (size - 4096))
+    if os.name == "posix":
+        scan = subprocess.run([sys.executable, str(Path(sys.argv[1], "cost.py")), "--scan"], capture_output=True, creationflags=d.NO_WINDOW)
+        assert scan.returncode != 0 and len(aside()) == n - 1
+        cost.update()
+        assert cost.broken and len(aside()) == n - 1
+        if worth.db:
+            cost.update()
+            assert cost.broken and len(aside()) == n - 1
+        assert worth.worth() is None and worth.db is None
     for _ in range(4):
         worth.worth()
         try:
@@ -2091,6 +2114,268 @@ def failed_review_leaves_the_users_edits_alone(s):
     s.repo()
     code, r = s.run(codex="partial", task=REVIEW)
     assert code == 3 and (s.cwd / "partial.txt").exists() and s.git("stash", "list") == "", r
+
+
+def project_state(s):
+    return s.git("rev-parse", "HEAD"), (s.cwd / ".git/index").read_bytes(), s.git("stash", "list")
+
+
+def copy_case(s, code, exit_code=0):
+    """Run with this project's own log and Git settings, including when interrupting one Git command."""
+    s.repo()
+    s.prepare()
+    setup = """
+import os, sys, json
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import delegate as d
+root = d.git('.', 'rev-parse', '--show-toplevel')
+"""
+    r = subprocess.run([sys.executable, "-c", setup + code, str(HERE)], cwd=s.cwd, env=s.env, capture_output=True, creationflags=d.NO_WINDOW)
+    assert r.returncode == exit_code, r.stderr
+    return json.loads(r.stdout) if r.stdout else None
+
+
+def locked_path_stops_the_whole_apply(s):
+    if os.name != "nt":
+        return
+    info = copy_case(s, """
+Path('b.txt').write_text('my edits')
+info = d.make_copy({}, root, 'locked')
+tree = Path(info['worktree'])
+(tree / 'a.txt').write_text('change')
+(tree / 'b.txt').unlink()
+print(json.dumps(info))
+""")
+    before = project_state(s)
+    with (s.cwd / "b.txt").open("rb"):
+        code, result = s.run("--apply", info["run_id"])
+    assert code == 0 and result.get("conflicts") == ["b.txt"] and not result.get("applied"), result
+    assert (s.cwd / "a.txt").read_text() == "a" and (s.cwd / "b.txt").read_text() == "my edits"
+    assert Path(info["worktree"]).exists() and project_state(s) == before
+
+
+def interrupted_apply_restores_only_missing_files(s):
+    info = copy_case(s, """
+Path('b.txt').write_text('old')
+Path('c.txt').write_text('dirty')
+info = d.make_copy({}, root, 'interrupted')
+tree = Path(info['worktree'])
+for name in ('a.txt', 'b.txt', 'c.txt'):
+    (tree / name).write_text('new')
+Path('later.txt').write_text('added after the copy')
+git = d.git
+def interrupt(folder, *args, **kw):
+    if args[0] == 'apply' and '--index' in args and '--check' not in args:
+        assert git(folder, *args[:-1], '--include=a.txt', args[-1], **kw) is not None
+        Path('b.txt').unlink()
+        Path('c.txt').unlink()
+        print(json.dumps(info), flush=True)
+        os._exit(23)  # die without releasing either marker
+    return git(folder, *args, **kw)
+d.git = interrupt
+d.apply_copy(info['run_id'])
+""", exit_code=23)
+    before = project_state(s)
+    ident = info["run_id"]
+    ref = "refs/orchestrator/" + ident
+    assert not (s.cwd / "c.txt").exists()
+    (s.cwd / "b.txt").write_text("edited after interruption")
+    code, r = s.run("--apply", ident)
+    assert code == 0 and r.get("before_apply") == s.git("rev-parse", ref) and not r.get("applied"), r
+    assert r["changed_since_apply"] == {"a.txt": "modified", "b.txt": "modified"}, r
+    assert (s.cwd / "c.txt").read_text() == "dirty" and (s.cwd / "a.txt").read_text() == "new"
+    assert (s.cwd / "b.txt").read_text() == "edited after interruption"
+    assert s.git("show", ref + ":later.txt") == "added after the copy" and Path(info["worktree"]).is_dir()
+    assert project_state(s) == before
+
+
+def skipped_deletion_is_not_a_success(s):
+    result = copy_case(s, """
+info = d.make_copy({}, root, 'deletion')
+tree = Path(info['worktree'])
+(tree / 'a.txt').unlink()
+(tree / 'new.txt').write_text('new')
+git = d.git
+def skip(folder, *args, **kw):
+    if args[0] == 'apply' and '--index' in args and '--check' not in args:
+        args = (*args[:-1], '--exclude=a.txt', args[-1])
+    return git(folder, *args, **kw)
+d.git = skip
+print(json.dumps(d.apply_copy(info['run_id'])))
+""")
+    assert not result.get("applied") and result["changed_since_apply"] == {"new.txt": "added"}, result
+    ref = "refs/orchestrator/" + result["run_id"]
+    assert Path(result["worktree"]).is_dir() and s.git("rev-parse", ref) == result["before_apply"]
+    assert (s.cwd / "a.txt").exists() and s.run("--apply", result["run_id"])[1].get("applied")
+    assert not (s.cwd / "a.txt").exists() and not s.git("for-each-ref", ref)
+
+
+def committed_copy_keeps_history_and_discards_only_cache(s):
+    info = copy_case(s, """
+Path('.gitignore').write_text('__pycache__/')
+print(json.dumps(d.make_copy({}, root, 'commit')))
+""")
+    before = project_state(s)
+    tree = Path(info["worktree"])
+    assert s.git("-C", str(tree), "rev-parse", "HEAD^") == before[0]
+    (tree / "a.txt").write_text("committed")
+    s.git("-C", str(tree), "commit", "-qam", "edit")
+    (tree / "__pycache__").mkdir()
+    (tree / "__pycache__/module.cpython-313.pyc").write_bytes(b"cache")
+    code, r = s.run("--apply", info["run_id"])
+    assert code == 0 and r.get("applied") and r.get("ignored_files") == 1 and not tree.exists(), r
+    assert (s.cwd / "a.txt").read_text() == "committed" and project_state(s) == before
+
+
+def unused_copies_are_removed(s):
+    copy_case(s, """
+from unittest.mock import patch
+git = d.git
+def failed_add(root, *args, **kw):
+    return None if 'worktree' in args and 'add' in args else git(root, *args, **kw)
+for failure in (patch.object(d, 'git', failed_add), patch.object(d, 'claim_file', return_value=False)):
+    with failure:
+        try:
+            d.make_copy({}, root, 'setup failed')
+            raise AssertionError('setup should have failed')
+        except d.UsageError:
+            pass
+    assert not list(Path('../worktrees').iterdir())
+d.claim(root)
+""")
+    args = ("--cwd", str(s.cwd), "--parallel", "--task-type", WRITE, "--engine", "agy")
+    code, r = s.run(*args, agy="auth")
+    assert code == 3 and "worktree" not in r and not list((s.tmp / "worktrees").iterdir()), r
+
+
+def apply_warning_keeps_the_answer_and_private_files(s):
+    marker = copy_case(s, "print(json.dumps(str(d.claim(root))))")
+    (s.cwd / ".gitignore").write_text(".env")
+    code, r = s.run("--cwd", str(s.cwd), "--parallel", "--task-type", WRITE, "--engine", "codex")
+    assert code == 0 and "worktree" in r, r
+    Path(marker).unlink()
+    tree = Path(r["worktree"])
+    (tree / ".env").write_text("keep")
+    ref = "refs/orchestrator/" + r["run_id"]
+    s.git("update-ref", ref, "HEAD")  # the backup cannot safely be made
+    code, resumed = s.run("--resume", r["session"], codex="write")
+    assert code == 0 and resumed["session"] == r["session"] and resumed["output"] == "done", resumed
+    assert resumed["files_changed_by_run"] == {"new.txt": "added"} and resumed["warnings"], resumed
+    assert Path(resumed["worktree"]) == tree and not (s.cwd / "new.txt").exists()
+    s.git("update-ref", "-d", ref, "HEAD")
+    code, applied = s.run("--apply", r["run_id"])
+    assert code == 0 and applied["applied"] and applied["ignored_files"] == 1 and ".env" in applied["warning"], applied
+    assert (tree / ".env").read_text() == "keep" and not (s.cwd / ".env").exists()
+
+
+def parallel_writers_keep_the_index_and_bring_every_change_back(s):
+    s.cwd = s.tmp / "worktrees" / "Grünes Haus"
+    s.cwd.mkdir(parents=True)
+    s.repo()
+    s.git("config", "core.autocrlf", "true")
+    (s.cwd / "a.txt").write_text("saved")
+    s.git("stash", "push", "-q")
+    (s.cwd / "a.txt").write_text("staged")
+    s.git("add", "a.txt")
+    (s.cwd / "a.txt").write_text("unstaged")
+    (s.cwd / ".gitignore").write_text(".env\nnode_modules/\n")
+    (s.cwd / ".env").write_text("ignored")
+    (s.cwd / "node_modules").mkdir()
+    (s.cwd / "node_modules/x").touch()
+    (s.cwd / "data.bin").write_bytes(b"\x00old")
+    (s.cwd / "lines.txt").write_bytes(b"one\r\ntwo\r\nthree\r\nfour\r\n")
+    before = project_state(s)
+    args = ("--task-type", WRITE, "--cwd", str(s.cwd), "--parallel", "--engine", "codex")
+    with s.start(*args, "--allow-dirty", "--prompt", "first", codex="sleep") as first:
+        try:
+            wait_for(lambda: (s.cwd / "started.txt").exists() or first.poll() is not None)
+            assert s.run("--status")[1]["worktrees"] == []
+            code, r = s.run(*args, "--title", "Second", codex="copy")
+            assert code == 0 and r.get("apply_with") == "delegate.py --apply " + r["run_id"], r
+            copy = s.cwd.parent / f"{s.cwd.name}-{r['run_id']}"
+            assert Path(r["worktree"]) == copy and (copy / "neu ä.txt").exists(), r
+            assert set(r["files_changed_by_run"]) == {"a.txt", "data.bin", "neu ä.txt", "lines.txt"}, r
+            assert (s.cwd / "a.txt").read_text() == "unstaged" and not (s.cwd / "neu ä.txt").exists()
+            item, = s.run("--status")[1]["worktrees"]
+            assert item["title"] == "Second" and item["state"] == "waiting" and item["age_s"] >= 0
+            assert s.run("--apply", r["run_id"])[1]["apply_with"] == r["apply_with"]
+        finally:
+            s.let_go()
+        out, err = first.communicate()
+        assert first.returncode == 0 and "worktree" not in json.loads(out), (out, err)
+    (s.cwd / "lines.txt").write_bytes(b"first\r\ntwo\r\nthree\r\nfour\r\n")
+    code, applied = s.run("--apply", r["run_id"])
+    assert code == 0 and applied.get("applied") and not copy.exists(), applied
+    assert s.run("--apply", r["run_id"])[1]["message"] == "already applied"
+    assert (s.cwd / "survived.txt").exists() and not (s.cwd / "a.txt").exists()
+    assert (s.cwd / "neu ä.txt").read_bytes() == b"new\r\n"
+    assert (s.cwd / "lines.txt").read_bytes() == b"first\r\ntwo\r\nthree\r\nlast\r\n"
+    assert (s.cwd / "data.bin").read_bytes() == b"\x00\xff\x01" and (s.cwd / ".env").read_text() == "ignored"
+    assert project_state(s) == before and not s.run("--status")[1]["worktrees"]
+
+
+def failed_copy_resumes_and_conflicts_leave_every_file_alone(s):
+    s.repo()
+    args = ("--task-type", WRITE, "--cwd", str(s.cwd), "--parallel", "--engine", "codex")
+    with s.start(*args[:-1], "agy", "--prompt", "first", agy="sleep") as first:
+        try:
+            wait_for(lambda: (s.cwd / "started.txt").exists() or first.poll() is not None)
+            code, r = s.run(*args, codex="partial", edit=lambda cfg: cfg.update(worktrees_dir=str(s.tmp / "copies")))
+            assert code == 3 and r.get("partial") and r["session"] == "codex-session", r
+            copy = Path(r["worktree"])
+            assert copy.parent == s.tmp / "copies" and (copy / "partial.txt").read_text() == "half"
+            assert not (s.cwd / "partial.txt").exists() and not s.git("stash", "list")
+        finally:
+            s.let_go()
+        first.communicate()
+    (copy / "a.txt").write_text("from copy")
+    (s.cwd / "a.txt").write_text("from project")
+    def contents():
+        return {p.name: p.read_bytes() for p in s.cwd.iterdir() if p.is_file()}, project_state(s)
+    before = contents()
+    code, resumed = s.run("--resume", r["session"], codex="write")
+    assert code == 0 and resumed.get("conflicts") == ["a.txt"] and Path(resumed["worktree"]) == copy, resumed
+    assert contents() == before and (copy / "new.txt").exists() and (copy / "partial.txt").exists()
+    assert s.run("--apply", r["run_id"])[1]["conflicts"] == ["a.txt"] and contents() == before
+    assert s.run("--apply", str(s.cwd))[0] == 4
+    # Even a replacement directory with the original Git link does not belong to the run.
+    saved = s.tmp / "saved"
+    copy.rename(saved)
+    copy.mkdir()
+    shutil.copyfile(saved / ".git", copy / ".git")
+    (copy / "mine").write_text("keep")
+    assert s.run("--apply", r["run_id"])[0] == 4 and (copy / "mine").read_text() == "keep" and contents() == before
+    copy.rename(s.tmp / "replacement")
+    saved.rename(copy)
+    (s.cwd / "a.txt").write_text("a")
+    assert s.run("--apply", r["run_id"])[1].get("applied") and not copy.exists()
+    assert (s.cwd / "new.txt").exists() and (s.cwd / "partial.txt").read_text() == "half"
+
+
+def parallel_only_needs_git_for_writes(s):
+    args = ("--cwd", str(s.cwd), "--parallel", "--task-type")
+    code, r = s.run(*args, WRITE)
+    assert code == 4 and "Git repository" in r["error"], r
+    assert s.run(*args, REVIEW, task=REVIEW)[0] == 0
+
+
+def copy_applies_when_the_project_is_free_again(s):
+    s.repo()
+    before = project_state(s)
+    args = ("--cwd", str(s.cwd), "--parallel", "--task-type", WRITE, "--prompt", "first")
+    with s.start(*args, codex="sleep") as first:
+        wait_for(lambda: (s.cwd / "started.txt").exists() or first.poll() is not None)
+        with s.start(*args, codex="wait_write") as second:
+            wait_for(lambda: (s.tmp / "worktrees").exists() or second.poll() is not None)
+            s.let_go()
+            first.communicate()
+            (s.bin / "second").touch()
+            out, err = second.communicate()
+            assert first.returncode == second.returncode == 0, (out, err)
+    result = json.loads(out)
+    assert result.get("applied") and "worktree" not in result, result
+    assert (s.cwd / "new.txt").exists() and (s.cwd / "survived.txt").exists() and project_state(s) == before
 
 
 def second_write_run_is_refused_until_the_first_is_settled(s):
@@ -3147,6 +3432,10 @@ def projects_list_refreshes_and_preserves_hand_written_lines(s):
 
 
 CASES = [  # the slow ones first, so that the last seconds are not spent waiting for one of them
+    parallel_writers_keep_the_index_and_bring_every_change_back, failed_copy_resumes_and_conflicts_leave_every_file_alone,
+    parallel_only_needs_git_for_writes, copy_applies_when_the_project_is_free_again,
+    locked_path_stops_the_whole_apply, interrupted_apply_restores_only_missing_files, skipped_deletion_is_not_a_success,
+    committed_copy_keeps_history_and_discards_only_cache, unused_copies_are_removed, apply_warning_keeps_the_answer_and_private_files,
     bench_runs_in_a_fresh_export_without_touching_the_repo, a_run_without_changes_is_pointed_out, unfinished_edits_are_handed_over, projects_list_refreshes_and_preserves_hand_written_lines,
     learning_filters_checks_and_updates_taste, bad_config_and_usage_exit_4, second_write_run_is_refused_until_the_first_is_settled,
     the_phone_rings_only_when_it_may, watchers_share_one_low_line, cut_off_run_is_continued_once, second_cut_ends_the_run, a_limit_only_stops_its_own_pool,

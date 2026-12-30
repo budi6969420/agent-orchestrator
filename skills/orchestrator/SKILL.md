@@ -28,13 +28,13 @@ Before changing a route, use `bench.py --results` if that task type has at least
 
 ## Steps
 
-1. Split the request into parts that can each be checked, one task type each, and send those of one type one by one to the same session with `--resume` (`--allow-dirty` only as under exit 4), checking each before the next.
-   Closely coupled edits stay together.
-   Settle design questions and shared interfaces first.
-   Different repos, read-only work and independent changes in separate `git worktree` folders may run in parallel.
-   List owned files and shared interfaces in each prompt, and leave shared files for later.
+1. Group coupled edits by type, reuse sessions with `--resume` and check each result.
+   Settle design and interfaces first, list each writer's files and interfaces, defer shared files.
+   While a writer runs, dependent tasks and your own edits wait.
+   Use `--parallel` for independent work on that project.
+   Run `--apply` when told, then test together since changes can pass separately and fail together.
 
-   Before anything bigger than a small edit, write 3 to 7 `Done when` lines: what a user can do then, which command proves it, what must stay.
+   Beyond small edits, write 3 to 7 `Done when` lines covering user outcomes, test commands and what must stay.
    Put them into the prompt and into `~/.cache/agent-orchestrator/plans/$CLAUDE_CODE_SESSION_ID.md`, with the request and one line per subtask (`state`, `session`, decisions), updated after each step and deleted when done.
    After compaction, read that plan, `git log` and `git status` before delegating.
 
@@ -67,15 +67,17 @@ Before changing a route, use `bench.py --results` if that task type has at least
    > Do not commit or push.
    > Finish with the files you changed, each test command with its real output, and anything unfinished.
 
-3. Run with `run_in_background: true` (up to 25 minutes per engine), start nothing else on that tree meanwhile, keep `--title` under ten words without secrets, and add `--engine` (and `--model`) only if the user named them:
+3. Use `run_in_background: true` (up to 25 minutes per engine), a `--title` under ten words without secrets, and `--engine` (and `--model`) only if the user named them:
 
    ```bash
    python3 ~/.claude/orchestrator/delegate.py --task-type TYPE --title "TITLE" --prompt-file FILE --cwd PROJECT_DIR
    ```
 
 4. Act on the exit code:
-   - Exit 0: verify as in step 5.
-   - Exit 2 (`delegate_to: claude_subagent`): give a native subagent the same prompt, with any `handover` before it.
+   - Exit 0: verify per step 5.
+     For `conflicts`, inspect both versions and ask before resolving in the copy and retrying `--apply`.
+   - Exit 2: give a native subagent the prompt prefixed by any `handover`.
+     Have it work in the returned `worktree` if present, then run `--apply RUN_ID`.
    - Exit 3 (all failed or skipped): read `reason`.
      If HEAD moved, `files_changed_by_run` or `dirty_before` is null, or `changed_by_run_and_dirty_before` lists files the user may have edited, inspect and ask before changing anything.
      Otherwise the edits are most likely the run's own: check the diff, ask if anything does not fit the task, else continue with `--resume` or another engine and `--allow-dirty`.

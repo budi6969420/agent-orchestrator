@@ -107,6 +107,8 @@ def config_problems(cfg):
     bad = []
     if cfg.get("version") != 1:
         bad.append("version must be 1")
+    if "worktrees_dir" in cfg and (not isinstance(cfg["worktrees_dir"], str) or not cfg["worktrees_dir"].strip()):
+        bad.append("worktrees_dir must be a non-empty path")
 
     def number(value):
         return not isinstance(value, bool) and isinstance(value, (int, float)) and value >= 0
@@ -535,7 +537,7 @@ def write_cooldowns(data):
         raise
 
 
-def log_attempt(task_type, cwd, title, model, attempt, output_path, parent, session=None, resumed=False, bench=False, titled=False, task=None):
+def log_attempt(task_type, cwd, title, model, attempt, output_path, parent, session=None, resumed=False, bench=False, titled=False, task=None, copy_id=None):
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     line = {
         "time": stamp(), "task_type": task_type, "cwd": str(cwd), "title": title, "titled": titled, "model": model, **attempt,
@@ -545,6 +547,8 @@ def log_attempt(task_type, cwd, title, model, attempt, output_path, parent, sess
         line["resumed"] = True
     if bench:
         line["bench"] = True
+    if copy_id:
+        line["copy_id"] = copy_id
     with open(LOG_DIR / "delegate.log.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps(line, ensure_ascii=False) + "\n")
 
@@ -634,13 +638,14 @@ def delete_old_runs(runs):
 # ---------------------------------------------------------------- working tree
 
 
-def git(root, *args, env=None, timeout=None):
+def git(root, *args, env=None, timeout=None, data=None):
     """Return stripped stdout, or None if git is missing, the command fails or takes longer than the timeout."""
     binary = shutil.which("git")
     if not binary:
         return None
     try:
-        r = subprocess.run([binary, "-C", str(root), *args], capture_output=True, stdin=subprocess.DEVNULL, env=env, timeout=timeout,
+        r = subprocess.run([binary, "-C", str(root), *args], capture_output=True, input=data,
+                           stdin=subprocess.DEVNULL if data is None else None, env=env, timeout=timeout,
                            creationflags=NO_WINDOW)
     except subprocess.TimeoutExpired:
         return None
@@ -655,7 +660,10 @@ def snapshot(root, cwd, timeout=None):
     if root:
         with tempfile.TemporaryDirectory() as tmp:
             index = Path(tmp) / "index"
-            real = Path(root) / (git(root, "rev-parse", "--git-path", "index", timeout=timeout) or "")
+            name = git(root, "rev-parse", "--git-path", "index", timeout=timeout)
+            if not name:
+                return None
+            real = Path(root) / name
             if real.is_file():
                 shutil.copy2(real, index)
             env = {**os.environ, "GIT_INDEX_FILE": str(index)}
@@ -762,19 +770,286 @@ def watch_for_changes(root, cwd, before, flag, stop, say, first, again):
     discard(flag)
 
 
-def claim(tree):
+def claim(tree, optional=False, copy=None):
     """Reserve a tree for one write run. A killed run leaves the marker, so its edits are not taken for the user's."""
     marker = LOG_DIR / "running" / hashlib.sha256(str(tree).encode()).hexdigest()[:16]
-    marker.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        with open(marker, "x", encoding="utf-8") as f:
-            f.write(f"{tree} since {stamp()}")
-    except FileExistsError:
+
+    def interrupted(path):
+        # Only recovery of this exact apply may take over its dead process's two markers.
+        if not copy or copy["state"] != "applying":
+            return False
+        import dashboard
+        owner = path.read_text(encoding="utf-8").rpartition("\n")[2]
+        run, _, pid = owner.partition(" ")
+        return run == copy["run_id"] and pid.isdecimal() and not dashboard.alive(int(pid))
+
+    text = f"{tree} since {stamp()}"
+    if copy:
+        text += f"\n{copy['run_id']} {os.getpid()}"
+    if not claim_file(marker, text, interrupted):
+        if optional and marker.is_file():
+            return None
         raise UsageError(
             f"another write run on {tree} is active or was interrupted; "
             f"once no engine is running, inspect the tree and delete {marker}"
         )
     return marker
+
+
+def copy_record(ident):
+    if not isinstance(ident, str) or not re.fullmatch(r"[0-9]{8}-[0-9]{6}-[0-9]{6}-[0-9]+", ident):
+        raise UsageError("invalid worktree run id")
+    return LOG_DIR / "worktrees" / f"{ident}.json"
+
+
+def save_copy(info, state):
+    path = copy_record(info["run_id"])
+    info["state"] = state
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(info), encoding="utf-8")
+    tmp.replace(path)
+
+
+def load_copy(ident):
+    path = copy_record(ident)
+    try:
+        info = json.loads(path.read_text(encoding="utf-8"))
+        if info["state"] == "applying":
+            paths = info["restore_paths"]
+            if (not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", info["before_apply"])
+                    or not isinstance(paths, list) or not all(isinstance(p, str) and p for p in paths)):
+                raise ValueError
+        if info["run_id"] == ident and all(isinstance(info[k], str) and info[k] for k in
+                                           ("root", "worktree", "base", "gitdir", "state", "title")):
+            return info
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    raise UsageError(f"unknown or damaged worktree record for {ident}")
+
+
+def check_copy(info):
+    root, tree = info["root"], Path(info["worktree"])
+    expected = "\n".join((info["worktree"], info["gitdir"], "HEAD"))
+    if (tree.name != f"{Path(root).name}-{info['run_id']}" or tree.resolve() != tree
+            or not tree.is_dir() or tree.stat().st_ino != info.get("directory_id")
+            or git(root, "rev-parse", "--show-toplevel") != root
+            or git(tree, "rev-parse", "--show-toplevel", "--absolute-git-dir", "--abbrev-ref", "HEAD") != expected
+            or git(tree, "merge-base", "--is-ancestor", info["base"], "HEAD") is None
+            or f"worktree {info['worktree']}" not in (git(root, "worktree", "list", "--porcelain", "-z") or "").split("\0")):
+        raise UsageError(f"Cannot verify the original detached worktree at {tree}. Left it alone.")
+
+
+def snapshot_commit(root, tree, message, parent):
+    return tree and git(root, "-c", "user.name=orchestrator", "-c", "user.email=agent@example.invalid",
+                        "commit-tree", tree, "-m", message, *(["-p", parent] if parent else []))
+
+
+def remove_unused_copy(info):
+    """Only for setup failures and runs that never started. Even ignored files must be absent."""
+    tree = Path(info["worktree"])
+    if not tree.is_dir() or tree.resolve() != tree or tree.stat().st_ino != info["directory_id"]:
+        return False
+    if not any(tree.iterdir()):
+        tree.rmdir()
+        return True
+    if (not info.get("gitdir") or git(tree, "rev-parse", "HEAD") != info["base"]
+            or git(tree, "--no-optional-locks", "status", "--porcelain", "--ignored", "--untracked-files=all") != ""):
+        return False
+    check_copy(info)
+    return git(info["root"], "worktree", "remove", str(tree)) is not None
+
+
+def make_copy(cfg, root, title):
+    repo = Path(root)
+    folder = repo.parent if repo.parent.name == "worktrees" else repo.parent / "worktrees"
+    if "worktrees_dir" in cfg:
+        folder = repo.parent / Path(cfg["worktrees_dir"]).expanduser()
+    ident = f"{datetime.now():%Y%m%d-%H%M%S-%f}-{os.getpid()}"
+    tree = folder.resolve() / f"{repo.name}-{ident}"
+    if repo in tree.parents:
+        raise UsageError("worktrees_dir must be outside the project")
+    start = snapshot(root, root)
+    base = snapshot_commit(root, start, f"Start of {ident}", git(root, "rev-parse", "--verify", "HEAD"))
+    if not base:
+        raise UsageError(f"Cannot snapshot {root} for --parallel.")
+    tree.mkdir(parents=True)
+    info = {"run_id": ident, "root": root, "worktree": tree.as_posix(), "base": base,
+            "directory_id": tree.stat().st_ino, "title": title, "created": time.time(), "state": "running"}
+    try:
+        added = git(root, "-c", "core.hooksPath=" + os.devnull, "worktree", "add", "--detach", str(tree), base)
+        info["gitdir"] = git(tree, "rev-parse", "--absolute-git-dir") if tree.is_dir() else None
+        if added is None or not info["gitdir"]:
+            raise UsageError(f"Cannot create the detached worktree at {tree}.")
+        if not claim_file(copy_record(ident), json.dumps(info), lambda path: False):
+            raise UsageError(f"Cannot record the worktree at {tree}.")
+    except (OSError, UsageError) as e:
+        if tree.exists() and not remove_unused_copy(info):
+            raise UsageError(f"{e} Cannot safely remove {tree}.") from e
+        raise
+    return info
+
+
+def recover_apply(info):
+    """Only put back missing paths from this apply. checkout-index without -f never replaces a file."""
+    root, commit = info["root"], info["before_apply"]
+    ref = f"refs/orchestrator/{info['run_id']}"
+    if git(root, "rev-parse", "--show-toplevel") != root or git(root, "rev-parse", "--verify", ref) != commit:
+        raise UsageError(f"Cannot verify the pre-apply commit {commit} at {ref}. Kept the copy.")
+    warning = "Apply did not finish. Restored missing files only."
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
+        missing = [p for p in info["restore_paths"] if not os.path.lexists(Path(root) / p)]
+        if missing:
+            paths = b"".join(os.fsencode(p) + b"\0" for p in missing)
+            if (git(root, "read-tree", commit, env=env) is None
+                    or git(root, "checkout-index", "-z", "--stdin", env=env, data=paths) is None):
+                warning = "Apply did not finish and some missing files could not be restored."
+    changed = changed_files(root, commit, snapshot(root, root))
+    if changed is not None and not any(changed.get(p) == "deleted" for p in missing):
+        save_copy(info, "incomplete")
+    return {"before_apply": commit, "changed_since_apply": changed,
+            "warning": f"{warning} Inspect the changes against {commit} before retrying."}
+
+
+def write_merged(info, current, merged, patch, env):
+    root, ident = info["root"], info["run_id"]
+    paths = changed_files(root, current, merged)
+    if not paths:
+        raise UsageError("Cannot check which files would be replaced. Kept the copy.")
+    for name in paths:
+        path = Path(root) / name
+        if os.path.lexists(path):
+            try:
+                if os.name == "nt":
+                    os.rename(path, path)
+                elif not os.access(path.parent, os.W_OK | os.X_OK):
+                    raise PermissionError("directory is not writable")
+            except OSError as e:
+                return {"conflicts": [name], "warning": f"Cannot replace {name}: {e}. Nothing applied."}
+
+    # Keep earlier recovery points reachable if another attempt also fails.
+    previous = info.get("before_apply", "")
+    commit = snapshot_commit(root, current, f"Before applying {ident}", previous)
+    if not commit or git(root, "update-ref", "--no-deref", f"refs/orchestrator/{ident}", commit, previous) is None:
+        raise UsageError("Cannot save the project before applying. Kept the copy.")
+    info.update(before_apply=commit, restore_paths=[p for p in paths if paths[p] != "added"])
+    save_copy(info, "applying")
+    try:
+        if git(root, "apply", "--whitespace=nowarn", "--index", patch, env=env) is not None and snapshot(root, root) == merged:
+            return {}
+    except OSError:
+        pass  # the writer or verification failed, so recover as for a nonzero exit
+    return recover_apply(info)
+
+
+def merge_copy(info, after):
+    """Merge entirely in a spare index. Only the checked diff from the current files may reach disk."""
+    root, base = info["root"], info["base"]
+    current = snapshot(root, root)
+    if not current or not after:
+        raise UsageError("Cannot read both working trees. Kept the copy.")
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
+        patch = str(Path(tmp) / "changes.patch")
+        diff = ("diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv",
+                "--src-prefix=a/", "--dst-prefix=b/", "--output=" + patch)
+        apply = ("apply", "--whitespace=nowarn")
+        if (git(root, *diff, base, after) is None or git(root, "read-tree", current, env=env) is None
+                or git(root, "update-index", "--refresh", env=env) is None):
+            raise UsageError("Cannot prepare the worktree changes. Kept the copy.")
+        if not os.path.getsize(patch):
+            return {}
+        if git(root, *apply, "--cached", "--3way", patch, env=env) is not None:
+            merged = git(root, "write-tree", env=env)
+            if merged == current:
+                return {}
+            if not merged or git(root, *diff, current, merged) is None or git(root, "read-tree", current, env=env) is None:
+                raise UsageError("Cannot prepare the merged changes. Kept the copy.")
+            if (git(root, "update-index", "--refresh", env=env) is not None
+                    and git(root, *apply, "--index", "--check", patch, env=env) is not None):
+                return write_merged(info, current, merged, patch, env)
+        conflicts = git(root, "diff", "--cached", "--name-only", "--diff-filter=U", "-z", current, env=env)
+        if conflicts:
+            return {"conflicts": conflicts.rstrip("\0").split("\0")}
+        # A delete/modify conflict or an obstruction can stop apply before it writes any merge stages.
+        ours = changed_files(root, base, after) or {}
+        theirs = changed_files(root, base, current) or {}
+        return {"conflicts": sorted(ours.keys() & theirs.keys()) or list(ours) or ["unknown"]}
+
+
+def bring_back(info):
+    """The caller holds the copy's marker. Never wait for the other writer."""
+    ident, root, tree = info["run_id"], info["root"], info["worktree"]
+    result = {"run_id": ident, "worktree": tree}
+    marker = claim(root, optional=True, copy=info)
+    if not marker:
+        if info["state"] != "applying":
+            save_copy(info, "waiting")
+        return {**result, "apply_with": f"delegate.py --apply {ident}"}
+    try:
+        if info["state"] == "applying":
+            return {**result, **recover_apply(info)}
+        check_copy(info)
+        after = snapshot(tree, tree)
+        problem = merge_copy(info, after)
+        if "conflicts" in problem:
+            save_copy(info, "conflict")
+        if problem:
+            return {**result, **problem}
+        info.pop("restore_paths", None)
+        save_copy(info, "applied")
+        result["applied"] = True
+        if info.get("before_apply"):
+            ref = f"refs/orchestrator/{ident}"
+            if git(root, "update-ref", "--no-deref", "-d", ref, info["before_apply"]) is None:
+                return {**result, "warning": f"Applied the changes but could not remove {ref}. Kept the copy."}
+        # Git normally refuses to remove a dirty tree. Only discard exactly the edits just applied.
+        check_copy(info)
+        ignored = git(tree, "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
+        if ignored is None:
+            return {**result, "warning": f"Kept {tree} because Git could not list its ignored files."}
+        if ignored:
+            names = ignored.rstrip("\0").split("\0")
+            result["ignored_files"] = len(names)
+            for name in names:
+                path = Path(tree) / name
+                if path.parent.name != "__pycache__" or path.suffix not in (".pyc", ".pyo") or path.is_symlink():
+                    return {**result, "warning": f"Kept the copy because ignored file {name} may not be cache output."}
+        if (git(tree, "diff", "--cached", "--quiet") is not None
+                and not any(p.parent != Path(tree) for p in Path(tree).rglob(".git"))
+                and snapshot(tree, tree) == after
+                and git(root, "worktree", "remove", "--force", tree) is not None):
+            del result["worktree"]
+        else:
+            result["warning"] = "Applied the changes but could not safely remove the copy."
+        return result
+    finally:
+        discard(marker)
+
+
+def apply_copy(ident):
+    info = load_copy(ident)
+    marker = claim(info["worktree"], copy=info)
+    try:
+        info = load_copy(ident)
+        if info["state"] == "applied":
+            return {"run_id": ident, "applied": True, "message": "already applied"}
+        return bring_back(info)
+    finally:
+        discard(marker)
+
+
+def remaining_copies():
+    copies = []
+    for path in (LOG_DIR / "worktrees").glob("*.json"):
+        try:
+            info = load_copy(path.stem)
+            if Path(info["worktree"]).is_dir():
+                copies.append({**{k: info[k] for k in ("run_id", "title", "worktree", "state")},
+                               "age_s": int(time.time() - info["created"])})
+        except (UsageError, OSError, KeyError, TypeError):
+            continue
+    return copies
 
 
 # ---------------------------------------------------------------- engine checks
@@ -981,10 +1256,11 @@ def command_template(cfg, engine, task_type, requested_model=None, resume=None):
 # ---------------------------------------------------------------- commands
 
 
-def delegate(cfg, task_type, prompt, cwd, allow_dirty, title, only_engine=None, requested_model=None, resume=None, bench=False, titled=False):
+def delegate(cfg, task_type, prompt, cwd, allow_dirty, title, only_engine=None, requested_model=None, resume=None, bench=False, titled=False, copy_info=None):
     """Run a task. titled says that the title was given and is not the start of the prompt."""
     read_only = task_type in cfg["read_only_task_types"]
     root = git(cwd, "rev-parse", "--show-toplevel")
+    project, copy_id = cwd, None
     if not resume:
         prefs = load_preferences(cfg, Path(root or cwd).name)
         if prefs:
@@ -993,10 +1269,18 @@ def delegate(cfg, task_type, prompt, cwd, allow_dirty, title, only_engine=None, 
                 f"{trimmed}\n\n"
                 f"How the user likes things. Follow it where it applies, the task above wins if they conflict:\n{prefs}"
             )
+    if copy_info:
+        copy_id, root = copy_info["run_id"], copy_info["worktree"]
+        cwd = Path(root) / project.relative_to(copy_info["root"])
+        if not cwd.is_dir() or not cwd.resolve().is_relative_to(root):
+            raise UsageError(f"Project directory missing in the copy: {cwd}")
+        allow_dirty = True  # preserve partial edits for fallback and resume, never stash in the shared repository
+        prompt = put_before("Other files may be somebody else's unfinished work, so change only the files named in the task"
+                            " (ignored files such as node_modules and .env are absent from this copy).", prompt)
     attempts, stashes, warnings = [], [], []
     start = dirty = files = None  # before the first engine: the snapshot and what was dirty. After the last one: what changed
     unfinished, ran, warned = [], False, []
-    task = f"{datetime.now():%Y%m%d-%H%M%S-%f}-{os.getpid()}"  # what all attempts have in common
+    task = copy_id if copy_id and not resume else f"{datetime.now():%Y%m%d-%H%M%S-%f}-{os.getpid()}"
     parent = valid_session(os.environ.get("CLAUDE_CODE_SESSION_ID"))
 
     def record(engine, status, reason, duration=0.0, output_path=None, model=None, session=None, continued=False):
@@ -1004,8 +1288,8 @@ def delegate(cfg, task_type, prompt, cwd, allow_dirty, title, only_engine=None, 
         attempts.append({"engine": engine, "status": status, "reason": reason, "duration_s": elapsed})
         if continued:
             attempts[-1]["continued"] = True
-        log_attempt(task_type, cwd, title, model or requested_model, attempts[-1], output_path,
-                    parent, session or resume, bool(resume), bench, titled, task)
+        log_attempt(task_type, project, title, model or requested_model, attempts[-1], output_path,
+                    parent, session or resume, bool(resume), bench, titled, task, copy_id)
         if status == "auth":
             login = cfg["engines"][engine].get("login_command", f"the {engine} login command")
             warnings.append(f"{engine} is not logged in: run `{login}` in a terminal")
@@ -1046,7 +1330,8 @@ def delegate(cfg, task_type, prompt, cwd, allow_dirty, title, only_engine=None, 
         run_id = f"{datetime.now():%Y%m%d-%H%M%S-%f}-{os.getpid()}-{engine}"
         stream, live = runs / f"{run_id}.jsonl", active / f"{run_id}.json"
         live.write_text(json.dumps({
-            "id": run_id, "engine": engine, "model": model, "task_type": task_type, "title": title, "titled": titled, "cwd": str(cwd),
+            "id": run_id, "engine": engine, "model": model, "task_type": task_type, "title": title, "titled": titled, "cwd": str(project),
+            "copy_id": copy_id,
             "pid": os.getpid(), "started": started, "deadline": started + cfg["timeout_seconds"] + 60,
             "stream": str(stream), "parent": parent, "task": task,
         }), encoding="utf-8")
@@ -1119,7 +1404,7 @@ def delegate(cfg, task_type, prompt, cwd, allow_dirty, title, only_engine=None, 
         why = f"fell back after: {tried}" if tried else first
         if engine == SUBAGENT:
             handed = {"engine": SUBAGENT, "status": "handed_over", "reason": why, "duration_s": 0.0}
-            log_attempt(task_type, cwd, title, None, handed, None, parent, bench=bench, titled=titled, task=task)
+            log_attempt(task_type, project, title, None, handed, None, parent, bench=bench, titled=titled, task=task, copy_id=copy_id)
             return DELEGATE, {
                 "delegate_to": SUBAGENT, "task_type": task_type, "reason": why, "attempts": attempts,
                 "stash_refs": stashes, "warnings": warnings, **report(),
@@ -1131,7 +1416,7 @@ def delegate(cfg, task_type, prompt, cwd, allow_dirty, title, only_engine=None, 
             record(engine, *skip)
             continue
 
-        clean = bool(root) and git(root, "status", "--porcelain") == ""
+        clean = bool(root) and git(root, "--no-optional-locks", "status", "--porcelain") == ""
         if root and not read_only and not clean and not allow_dirty:
             raise UsageError(f"{root} has uncommitted changes; commit or stash them, or pass --allow-dirty")
         head, before = root and git(root, "rev-parse", "HEAD"), snapshot(root, cwd)
@@ -1329,6 +1614,7 @@ def status_report(cfg):
     return {
         "config": str(ROUTES), "cooldown_file": str(COOLDOWNS), "log_dir": str(LOG_DIR),
         "installed": installed, "quota": left,
+        "worktrees": remaining_copies(),
         "cooldowns": read_cooldowns(), "track_record": track_record(rows), "typical_durations": typical_durations(rows), "recent_attempts": rows[-5:],
     }
 
@@ -1456,6 +1742,8 @@ def main(argv=None):
     p.add_argument("--engine", help="use only this engine, without fallback")
     p.add_argument("--model", help="model to use with --engine")
     p.add_argument("--allow-dirty", action="store_true", help="run a write task although the git tree has changes")
+    p.add_argument("--parallel", action="store_true", help="use a detached copy if another run is writing to the project")
+    p.add_argument("--apply", metavar="RUN_ID", help="bring a copy's changes back to the project")
     p.add_argument("--dry-run", action="store_true", help="show which engine would be used, without model calls")
     p.add_argument("--status", action="store_true", help="show remaining quota, cooldowns and recent attempts")
     p.add_argument("--usage", action="store_true", help="show the remaining usage of every account as text, uses no quota")
@@ -1468,6 +1756,8 @@ def main(argv=None):
             import selftest
             return selftest.main()
         cfg = load_config()
+        if args.apply is not None and any(v is not None and v is not False for k, v in vars(args).items() if k != "apply"):
+            raise UsageError("--apply takes only a run id")
         if args.resume is not None and any(v is not None for v in (args.task_type, args.cwd, args.engine, args.model)):
             raise UsageError("--resume cannot be combined with --task-type, --cwd, --engine or --model")
         if args.model is not None and args.engine is None:
@@ -1481,13 +1771,16 @@ def main(argv=None):
         if args.usage:
             print(usage_report(cfg))
             return OK
-        if args.clear_cooldown:
+        if args.apply is not None:
+            result = apply_copy(args.apply)
+        elif args.clear_cooldown:
             result = clear_cooldown(cfg, args.clear_cooldown)
         elif args.status:
             result = status_report(cfg)
         elif args.dry_run:
             result = dry_run(cfg, args.task_type)
         else:
+            copy_info = None
             if args.resume is not None:
                 row = resume_from_log(cfg, args.resume)
                 args.engine, args.task_type, args.cwd, args.model = (
@@ -1497,6 +1790,12 @@ def main(argv=None):
                     raise UsageError(f"session '{args.resume}' has no project directory in the log")
                 if args.model is not None and not isinstance(args.model, str):
                     raise UsageError(f"session '{args.resume}' has an invalid model in the log")
+                if row.get("copy_id"):
+                    info = load_copy(row["copy_id"])
+                    if info["state"] != "applied":
+                        if args.task_type in cfg["read_only_task_types"]:
+                            raise UsageError("Cannot resume a write run with a read-only route.")
+                        copy_info = info
             if not args.task_type:
                 raise UsageError("--task-type is required")
             cwd = Path(args.cwd if args.cwd is not None else ".").expanduser().resolve()
@@ -1507,16 +1806,50 @@ def main(argv=None):
             low = memory.short_of(memory.free()) is not None
             title = ((args.title or "").strip() or prompt.strip()).splitlines()[0][:120]
             if args.task_type not in cfg["read_only_task_types"]:
-                marker = claim(git(cwd, "rev-parse", "--show-toplevel") or cwd)
+                root = git(cwd, "rev-parse", "--show-toplevel")
+                if args.parallel and not root:
+                    raise UsageError("--parallel requires a Git repository for write runs.")
+                if not copy_info:
+                    marker = claim(root or cwd, optional=args.parallel)
+                    if not marker:
+                        copy_info = make_copy(cfg, root, title)
+                if copy_info:
+                    marker = claim(copy_info["worktree"], copy=copy_info)
             try:
+                if copy_info:
+                    if root != copy_info["root"]:
+                        raise UsageError("The session's project has changed. Kept the copy.")
+                    if copy_info["state"] == "applying":
+                        raise UsageError(f"Recover the interrupted apply first with --apply {copy_info['run_id']}.")
+                    check_copy(copy_info)
+                    save_copy(copy_info, "running")
                 code, result = delegate(cfg, args.task_type, prompt, cwd, args.allow_dirty, title,
-                                        args.engine, args.model, args.resume, titled=bool((args.title or "").strip()))
+                                        args.engine, args.model, args.resume, titled=bool((args.title or "").strip()), copy_info=copy_info)
+                if copy_info:
+                    if code == OK:
+                        try:
+                            brought = bring_back(copy_info)
+                        except (UsageError, OSError) as e:
+                            brought = {"run_id": copy_info["run_id"], "worktree": copy_info["worktree"], "warning": str(e)}
+                        if "warning" in brought:
+                            result["warnings"].append(brought.pop("warning"))
+                        result.update(brought)
+                    elif (code == ALL_FAILED and not args.resume and "files_changed_by_run" not in result
+                          and remove_unused_copy(copy_info)):
+                        discard(copy_record(copy_info["run_id"]))
+                    else:
+                        result.update(run_id=copy_info["run_id"], worktree=copy_info["worktree"])
+                        if code == DELEGATE:
+                            result["apply_with"] = f"delegate.py --apply {copy_info['run_id']}"
+                        save_copy(copy_info, "failed" if code != DELEGATE else "handed_over")
                 done = done_marker(os.environ.get("CLAUDE_CODE_SESSION_ID"))
                 if done:
                     done.parent.mkdir(exist_ok=True)
                     done.touch()
             except UsageError as e:
                 code, result = USAGE, {"error": str(e)}
+                if copy_info:
+                    result.update(run_id=copy_info["run_id"], worktree=copy_info["worktree"])
             if low:
                 result["memory_low"] = True  # the chat should start nothing else in parallel
             # Not in a finally block: after a kill or a crash the marker has to stay.

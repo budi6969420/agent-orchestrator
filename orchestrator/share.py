@@ -518,11 +518,13 @@ def reduced(state):
     def agent(a):
         return {
             **{k: a.get(k) for k in ("id", "kind", "engine", "model", "state", "since", "parent", "usual", "unchanged", "duration", "status", "failure", "until", "cost", "share")},
-            "title": public_title(a), "cwd": public_folder(a["cwd"]), "steps": [public_step(step) for step in a["steps"][-1:]],
+            "title": public_title(a), "cwd": public_folder(a["cwd"]), "own_copy": a.get("own_copy") is True,
+            "steps": [public_step(step) for step in a["steps"][-1:]],
         }
 
     def run(r):
-        return {**{k: r.get(k) for k in ("id", "engine", "start", "end", "parent")}, "title": public_title(r), "cwd": public_folder(r["cwd"])}
+        return {**{k: r.get(k) for k in ("id", "engine", "start", "end", "parent")}, "title": public_title(r),
+                "cwd": public_folder(r["cwd"]), "own_copy": r.get("own_copy") is True}
 
     def account(a):
         return {"name": a["name"], "windows": [{**w, "label": scrub(w["label"])} for w in a["windows"]], "note": "" if a["windows"] else "Not available"}

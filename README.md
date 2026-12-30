@@ -126,6 +126,17 @@ No other engine runs if the failed one moved `HEAD` or if its changes are unknow
 
 If a write run has changed no file after 5 minutes, one line on stderr says so, and Dispo shows it under that agent until the first change.
 
+### Independent writes in one project
+
+Use `--parallel` for independent tasks and name the files each writer owns.
+Only a second writer gets a detached Git worktree with the current edits and untracked files, excluding ignored files.
+Copies go in `worktrees` beside the repository or in the existing parent named `worktrees`, unless you set `worktrees_dir` in `routes.json`.
+On success the script checks a three-way apply and brings back clean changes without staging them.
+If the project is busy, run the returned `delegate.py --apply RUN_ID` when it is free.
+Conflicts leave the project untouched and the copy in place, and `--resume` continues a failed run in its copy.
+After a crash, `--apply` restores only missing files and reports remaining changes against the saved `before_apply` commit.
+Use `--status` to find remaining copies and test the combined changes after applying.
+
 ### Learning
 
 Once a day, `done.py` starts `learn.py --if-due` in the background to learn how you like work done.

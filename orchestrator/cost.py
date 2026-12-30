@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -531,6 +532,13 @@ def update(own_process=False):
         except sqlite3.DatabaseError as e:
             if type(e) is not sqlite3.DatabaseError:  # such as an OperationalError, when it is locked
                 raise
+            if os.name == "posix":
+                if own_process:
+                    raise  # only the page process knows when the reader has closed
+                with Costs.lock:
+                    if not broken or Costs.readers:
+                        broken = True
+                        return
             broken = True
             set_aside()  # fails on Windows while the page still has it open, then the next round tries again
             broken = False
@@ -546,8 +554,10 @@ def update(own_process=False):
 class Costs:
     """Answers the page from the record. It never reads the files of the CLIs, and an answer is kept until the record changes."""
 
+    lock, readers = threading.Lock(), weakref.WeakSet()
+
     def __init__(self):
-        self.lock, self.db, self.version, self.known = threading.Lock(), None, None, {}
+        self.db, self.version, self.known = None, None, {}
 
     def ask(self, key, work):
         global broken
@@ -556,7 +566,9 @@ class Costs:
                 if broken:
                     self.close()
                     return None
-                self.db = self.db or connect()
+                if not self.db:
+                    self.db = connect()
+                    self.readers.add(self)
                 version = self.db.execute("pragma data_version").fetchone(), d.ROUTES.stat().st_mtime_ns if d.ROUTES.exists() else 0, local_day(time.time())
                 if version != self.version:
                     self.version, self.known, (self.prices, self.monthly) = version, {}, settings()
@@ -571,6 +583,7 @@ class Costs:
     def close(self):
         if self.db:
             self.db.close()
+            self.readers.discard(self)
         self.db = self.version = None
 
     def of_task(self, parts):
