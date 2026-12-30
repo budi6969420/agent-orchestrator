@@ -27,6 +27,7 @@ KEEP_SECONDS = 90 * 86400  # how long single requests are remembered, longer tha
 SAVE_BYTES = 32 * 1024 * 1024  # how much is read at most before the position is saved
 BIG_BYTES = 64 * 1024 * 1024  # more than this is read by a process of its own, so that the page stays fast
 TOKENS = ("input", "cached", "write_5m", "write_1h", "output")
+broken = False  # whether the record seems damaged. The page lets go of it then, so that it can be renamed
 RECORD_ERRORS = (sqlite3.Error, OSError, ValueError, KeyError, IndexError, TypeError, AttributeError)
 
 # USD per million tokens, for the models seen so far. routes.json has the same table, the one that was checked last wins.
@@ -42,6 +43,11 @@ PRICES = json.loads("""{
     "claude-opus-5-5": { "input": 4, "cached": 0.2, "write_5m": 5, "write_1h": 8, "output": 20, "fast": 2 },
     "claude-opus-5": { "input": 5, "cached": 0.5, "write_5m": 6.25, "write_1h": 10, "output": 25, "fast": 2 },
     "claude-opus-4-8": { "input": 5, "cached": 0.5, "write_5m": 6.25, "write_1h": 10, "output": 25 },
+    "claude-opus-4-7": { "input": 5, "cached": 0.5, "write_5m": 6.25, "write_1h": 10, "output": 25 },
+    "claude-opus-4-6": { "input": 5, "cached": 0.5, "write_5m": 6.25, "write_1h": 10, "output": 25 },
+    "claude-opus-4-5": { "input": 5, "cached": 0.5, "write_5m": 6.25, "write_1h": 10, "output": 25 },
+    "claude-fable-5-2": { "input": 8, "cached": 0.2, "write_5m": 10, "write_1h": 16, "output": 40, "fast": 2 },
+    "claude-fable-5-1": { "input": 10, "cached": 0.25, "write_5m": 12.5, "write_1h": 20, "output": 50 },
     "claude-fable-5": { "input": 10, "cached": 1, "write_5m": 12.5, "write_1h": 20, "output": 50 },
     "claude-sonnet-5-6": { "input": 2, "cached": 0.1, "write_5m": 2.5, "write_1h": 4, "output": 10 },
     "claude-sonnet-5-5": { "input": 2, "cached": 0.1, "write_5m": 2.5, "write_1h": 4, "output": 10 },
@@ -80,7 +86,7 @@ def settings():
             raise ValueError
     except (OSError, ValueError):
         return PRICES, {}
-    own = cfg.get("prices", PRICES)
+    own = cfg.get("prices") or PRICES
     older, newer = sorted((PRICES, own), key=lambda table: table["checked"])
     return {**newer, "models": {**older["models"], **newer["models"]}}, cfg.get("monthly_price_usd", {})
 
@@ -92,6 +98,8 @@ def plain(model):
 
 def usd(models, model, kind, tokens):
     """Return the price of these tokens, or None without an official one."""
+    if kind == "unread":  # see Scan.estimate
+        return None
     price = models.get(plain(model))
     if price and kind == "long":
         price = price.get("long")
@@ -125,15 +133,34 @@ create table if not exists done (first_scan real);
 def connect():
     d.LOG_DIR.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(RECORD, timeout=30, check_same_thread=False)
-    db.execute("pragma journal_mode=wal")
-    db.executescript(SCHEMA)
-    return db
+    try:
+        db.execute("pragma journal_mode=wal")
+        db.executescript(SCHEMA)
+        return db
+    except sqlite3.Error:
+        db.close()
+        raise
+
+
+def check(db):
+    if db.execute("pragma quick_check(1)").fetchone()[0] != "ok":
+        raise sqlite3.DatabaseError("the record is malformed")
+
+
+def set_aside():
+    """Rename a damaged record together with what SQLite keeps next to it. The next round counts anew."""
+    n = 1
+    while Path(f"{RECORD}.broken-{n}").exists():
+        n += 1
+    for ending in ("", "-wal", "-shm"):
+        if os.path.exists(f"{RECORD}{ending}"):
+            os.rename(f"{RECORD}{ending}", f"{RECORD}.broken-{n}{ending}")
 
 
 def read_only(path):
     """Open a database of another program without leaving anything next to it, which SQLite does for one in WAL mode."""
     try:
-        writing = os.path.getsize(f"{path}-wal") > 0
+        writing = os.path.getsize(f"{path}-wal") > 0 and os.path.exists(f"{path}-shm")
     except OSError:
         writing = False
     return sqlite3.connect(f"{Path(path).resolve().as_uri()}?{'mode=ro' if writing else 'immutable=1'}", uri=True)
@@ -202,6 +229,7 @@ class Scan:
     def give_up(self, ident, seen, path):
         """Something being written is tried again in the next round, an old broken file only when it changes."""
         self.db.rollback()
+        check(self.db)
         try:
             if time.time() - os.path.getmtime(path) > 3600:
                 row = self.db.execute("select position, state from file where id = ?", (ident,)).fetchone()
@@ -300,15 +328,22 @@ class Scan:
     # ---- without the real numbers
 
     def estimate(self, ident, seen):
-        """Without a program that unpacks old Codex sessions only their total is known. It is split like the sessions that could be read."""
+        """Without a program that unpacks old Codex sessions only their total is known. It is split like the sessions that could be read.
+
+        The total of an automatic review can begin with the one of an earlier review, which the database does not name. So it is left out.
+        """
         row = self.db.execute("select position, state from file where id = ?", (ident,)).fetchone()
         if row:  # it was read before Codex compressed it
             return self.save(ident, seen, row[0], json.loads(row[1]))
         with closing(read_only(d.env_path("CODEX_HOME", "~/.codex") / "state_5.sqlite")) as db:
-            model, at, total = db.execute("select model, created_at, tokens_used from threads where id = ?", (ident,)).fetchone()
+            db.row_factory = sqlite3.Row
+            thread = dict(db.execute("select * from threads where id = ?", (ident,)).fetchone())
+        model, at, total = thread["model"] or "unknown", thread["created_at"], thread["tokens_used"]
         parts = self.db.execute("select sum(input), sum(cached), sum(write_5m), sum(write_1h), sum(output) from day where engine = 'codex' and about = 0").fetchone()
-        if parts[0]:
-            self.add(ident, ident, at, "codex", model or "unknown", "", [round(total * n / sum(parts)) for n in parts], 1)
+        if thread.get("thread_source", "guardian_review") == "guardian_review":
+            self.add(ident, ident, at, "codex", model, "unread", (total, 0, 0, 0, 0), 1)
+        elif parts[0]:
+            self.add(ident, ident, at, "codex", model, "", [round(total * n / sum(parts)) for n in parts], 1)
         self.save(ident, seen, 0, {"estimate": True})
 
     def finish_first_scan(self):
@@ -350,8 +385,8 @@ def older_claude_work(db):
 
 
 def changed_files(db):
-    """Return (id, how it looks now, bytes, engine, path) of every record that is new or changed, the older ones first."""
-    known = dict(db.execute("select id, seen from file"))
+    """Return (id, how it looks now, bytes to read, engine, path) of every record that is new or changed, the older ones first."""
+    known = {ident: (seen, position) for ident, seen, position in db.execute("select id, seen, position from file")}
     claude, codex = d.env_path("CLAUDE_CONFIG_DIR", "~/.claude") / "projects", d.env_path("CODEX_HOME", "~/.codex")
     found = []
     # A chat before its subagents: they may begin with a copy of what it did.
@@ -372,8 +407,10 @@ def changed_files(db):
                 except OSError:
                     continue
                 seen = f"{name[-4:]} {looks}"
-                if known.get(ident) != seen:
-                    found.append(((rank if ident[:6] != "agent-" else 1, looks[0][0]), (ident, seen, looks[0][1], engine, path)))
+                before, position = known.get(ident, ("", 0))
+                if before != seen:
+                    unread = 0 if before and name.endswith(".zst") else max(0, looks[0][1] - position)  # compressed, but read before
+                    found.append(((rank if ident[:6] != "agent-" else 1, looks[0][0]), (ident, seen, unread, engine, path)))
     return [row for _, row in sorted(found)]
 
 
@@ -472,20 +509,35 @@ def first(data, *path):
 
 def update(own_process=False):
     """Read what is new, unless another process does it already. Much of it goes to a process of its own with low priority."""
-    with closing(connect()) as db, closing(sqlite3.connect(f"{RECORD}.lock", timeout=0)) as lock:
+    global broken
+    d.LOG_DIR.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(f"{RECORD}.lock", timeout=0)) as lock:
         try:
             lock.execute("begin exclusive")  # unlike a file it is free again when this process ends, however that happens
         except sqlite3.OperationalError:
             return
-        files = changed_files(db)
-        if own_process or sum(size for _, _, size, _, _ in files) <= BIG_BYTES:
-            scan = Scan(db)
-            scan.run(files)
-            if scan.first:
-                scan.finish_first_scan()
+        try:
+            with closing(connect()) as db:
+                if broken:
+                    check(db)
+                    broken = False
+                files = changed_files(db)
+                if own_process or sum(size for _, _, size, _, _ in files) <= BIG_BYTES:
+                    scan = Scan(db)
+                    scan.run(files)
+                    if scan.first:
+                        scan.finish_first_scan()
+                    return
+        except sqlite3.DatabaseError as e:
+            if type(e) is not sqlite3.DatabaseError:  # such as an OperationalError, when it is locked
+                raise
+            broken = True
+            set_aside()  # fails on Windows while the page still has it open, then the next round tries again
+            broken = False
             return
-    subprocess.run([sys.executable, str(Path(__file__).resolve()), "--scan"], env=d.child_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                   stderr=subprocess.DEVNULL, creationflags=d.NO_WINDOW)
+    scan = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--scan"], env=d.child_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, creationflags=d.NO_WINDOW)
+    broken = broken or scan.returncode != 0  # the next round looks
 
 
 # ---------------------------------------------------------------- what it was worth
@@ -498,8 +550,12 @@ class Costs:
         self.lock, self.db, self.version, self.known = threading.Lock(), None, None, {}
 
     def ask(self, key, work):
+        global broken
         try:
             with self.lock:
+                if broken:
+                    self.close()
+                    return None
                 self.db = self.db or connect()
                 version = self.db.execute("pragma data_version").fetchone(), d.ROUTES.stat().st_mtime_ns if d.ROUTES.exists() else 0, local_day(time.time())
                 if version != self.version:
@@ -507,13 +563,21 @@ class Costs:
                 if key not in self.known:
                     self.known[key] = work()
                 return self.known[key]
-        except RECORD_ERRORS:
+        except RECORD_ERRORS as e:
+            if type(e) is sqlite3.DatabaseError:
+                broken = True
             return None
 
+    def close(self):
+        if self.db:
+            self.db.close()
+        self.db = self.version = None
+
     def of_task(self, parts):
-        """Return what the work in [(conversation, start, end)] cost, or None if that is not known for all of it."""
-        parts = tuple(part for part in parts if part[0])
-        return self.ask(parts, lambda: self.sum_up(parts)) if parts else None
+        """Return what the work in [(conversation, start, end)] cost. Work without a known conversation is missing, so the rest is an estimate."""
+        known = tuple(part for part in parts if part[0])
+        found = self.ask(known, lambda: self.sum_up(known)) if known else None
+        return found and {**found, "about": found["about"] or len(known) < len(parts)}
 
     def sum_up(self, parts):
         rows = self.db.execute(
@@ -550,7 +614,7 @@ class Costs:
             price = usd(self.prices["models"], model, kind, tokens)
             line = engines.setdefault(engine, {"engine": engine, "since": day, "month": 0, "before": 0, "about_month": False, "about": False})
             if price is None:
-                unpriced.add(plain(model))
+                unpriced.add("older compressed Codex reviews" if kind == "unread" else plain(model))
                 continue
             now = day[:7] == month
             line["month" if now else "before"] += price

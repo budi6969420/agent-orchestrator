@@ -684,12 +684,12 @@ def with_costs(agents, past):
     """Add what each agent's work cost. The attempts of one task are one amount, on the last of them."""
     tasks = [(a, a.pop("task", None), a.pop("work", None) or (a["id"], 0, FOREVER)) for a in agents]
     for a, task, work in tasks:
-        work = [work]
+        work = [work] if work[0] or a.get("duration", 1) >= 1 else []
         if task:
             attempts = [r for r in past if r["task"] == task and r["id"] != a["id"]]
             if any(r["duration_s"] >= 1 and r["start"] > a["since"] for r in attempts) or any(t == task and b["since"] > a["since"] for b, t, _ in tasks):
                 continue
-            work += map(work_of, attempts)
+            work += [work_of(r) for r in attempts if r["session"] or r["duration_s"] >= 1]
         found = a["cost"] = costs.of_task(work)
         if found and a["kind"] == "delegate" and a["state"] != "working" and len(found["lines"]) == 1:
             a["share"] = usage.share(a, work)

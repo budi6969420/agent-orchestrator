@@ -1594,8 +1594,8 @@ packed = b"\x28\xb5\x2f\xfd\xa0" + len(data).to_bytes(4, "little") + (len(data) 
 file.with_name(file.name + ".zst").write_bytes(packed)
 (sessions / f"rollout-{ident % 3}.jsonl.zst").write_bytes(packed)
 with sqlite3.connect(sessions.parent / "state_5.sqlite") as db:
-    db.execute("create table threads (id text, model text, created_at integer, tokens_used integer)")
-    db.execute("insert into threads values (?, 'gpt-a', ?, 1000)", (ident % 3, NOW))
+    db.execute("create table threads (id text, model text, created_at integer, tokens_used integer, thread_source text)")
+    db.executemany("insert into threads values (?, 'gpt-a', ?, 1000, ?)", [(ident % 3, NOW, "user"), (ident % 4, NOW, "guardian_review")])
 db.close()
 before = dollars(ident % 1)
 cost.update()
@@ -1603,6 +1603,14 @@ able = sys.version_info >= (3, 14) or cost.unpacker()
 assert dollars(ident % 1) == before + 100 * bool(able), "it is still the same session"
 found = worth.of_task([(ident % 3, 0, ALL)])
 assert found["usd"] > 0 and found["about"] == (not able), found
+
+# The total of a review can contain the one of an earlier review.
+cost.unpacker = lambda: None
+sys.modules["compression"] = None
+(sessions / f"rollout-{ident % 4}.jsonl.zst").write_bytes(packed)
+before = total()
+cost.update()
+assert total() == before and worth.worth()["unpriced"] == ["older compressed Codex reviews"]
 """)
 
 
@@ -1621,6 +1629,8 @@ past = [row("second", "codex", session, NOW - 120, 60), row("first", "codex", se
 agents = [dashboard.agent("session", "claude", None, "", "/x", "working", NOW, [], "chat"), dashboard.agent("subagent", "claude", None, "", "/x", "working", NOW, [], "agent-a", "chat")]
 shown = {a["id"]: a.get("cost") and round(a["cost"]["usd"] * 1e6) for a in dashboard.with_costs(agents + [dashboard.ended_run(r) for r in past], past)}
 assert shown == {"chat": 500, "agent-a": 100, "second": 300, "first": None, "skipped": None, "other": None}, shown
+def about(*others): return dashboard.with_costs([dashboard.ended_run(past[0])], [*past, *others])[0]["cost"]["about"]
+assert not about() and about(row("lost", "agy", None, NOW - 500, 60)), "an attempt without a session is missing in the sum"
 """)
 
 
@@ -1695,6 +1705,70 @@ assert total() == 90000 and [dollars(f"chat-{n}") for n in range(3)] == [30000] 
 with sqlite3.connect(cost.RECORD) as db:
     assert db.execute("select count(*) from done").fetchone() == (1,)
 db.close()
+""")
+
+
+def only_unread_parts_start_a_scan_process(s):
+    count_costs(s, r"""
+ident, started = "00000000-0000-0000-0000-000000000001", []
+cost.BIG_BYTES = 2000
+class Result: returncode = 0
+cost.subprocess.run = lambda *args, **options: started.append(1) or Result
+write(chats / "chat.jsonl", *(said(str(n), 1) for n in range(50)))
+file = sessions / f"rollout-{ident}.jsonl"
+write(file, turn(), *(told(n, 0, 0, 1) for n in range(50)))
+cost.update()
+assert started == [1]
+cost.update(own_process=True)
+write(chats / "chat.jsonl", said("new", 1))
+file.unlink()
+file.with_name(file.name + ".zst").write_bytes(b"x" * 3000)
+with cost.closing(cost.connect()) as db:
+    assert {name: size for name, _, size, _, _ in cost.changed_files(db)} == {"chat": len(said("new", 1)), ident: 0}
+""")
+
+
+def a_damaged_record_is_counted_anew(s):
+    count_costs(s, r"""
+write(chats / "chat.jsonl", *(said(str(n), 1) for n in range(300)))
+cost.update()
+assert total() == 30000
+size = cost.RECORD.stat().st_size
+aside = lambda: sorted(p.name for p in cost.RECORD.parent.glob("*.broken-?"))
+for n, damage in enumerate((b"this is not a database " * 200, None), 1):
+    if damage:
+        worth.close()
+        cost.RECORD.write_bytes(damage)
+    else:  # pages in the middle, while the page has it open
+        with cost.closing(cost.connect()) as db:
+            db.execute("pragma wal_checkpoint(truncate)")
+        with open(cost.RECORD, "r+b") as f:
+            f.seek(4096)
+            f.write(b"\xff" * (size - 4096))
+    for _ in range(4):
+        worth.worth()
+        try:
+            cost.update()
+        except OSError:
+            pass  # still open on Windows
+    assert total() == 30000 and aside() == [f"cost.sqlite.broken-{i}" for i in range(1, n + 1)], aside()
+
+# One that is only locked stays.
+with cost.closing(cost.connect()) as db:
+    db.execute("begin exclusive")
+    connect = sqlite3.connect
+    cost.sqlite3.connect = lambda *args, **options: connect(*args, **{**options, "timeout": 0})
+    write(chats / "chat.jsonl", said("new", 1))
+    try:
+        cost.update()
+        raise AssertionError("not locked")
+    except sqlite3.OperationalError:
+        pass
+assert len(aside()) == 2 and not cost.broken
+
+cfg["prices"] = None
+d.ROUTES.write_text(json.dumps(cfg))
+assert cost.settings()[0]["models"] == cost.PRICES["models"]
 """)
 
 
@@ -3091,7 +3165,7 @@ CASES = [  # the slow ones first, so that the last seconds are not spent waiting
     nobody_gets_an_answer_before_it_is_clear_where_the_pc_is, only_a_watching_television_keeps_the_pc_awake,
     usage_is_checked_once_a_minute_or_when_somebody_looks, one_failed_usage_check_keeps_the_last_numbers, a_viewer_keeps_the_dashboard_running,
     first_scan_survives_a_restart_and_a_second_process, each_claude_request_costs_once, codex_sessions_cost_what_is_new_in_them, several_attempts_are_one_amount,
-    share_of_the_limit_needs_the_window_alone, totals_follow_the_local_month, agy_conversations_are_counted,
+    share_of_the_limit_needs_the_window_alone, totals_follow_the_local_month, only_unread_parts_start_a_scan_process, a_damaged_record_is_counted_anew, agy_conversations_are_counted,
     all_engines_fail, subagent_route,
     larger_tasks_need_more_quota, only_agy_is_told_to_ignore_its_plugins,
     low_agy_quota_is_skipped, low_codex_quota_is_skipped, task_args_apply_to_their_task_only,

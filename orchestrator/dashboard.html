@@ -746,7 +746,7 @@ function showWorth(data) {
   const text = data.counting ? "Counting what the work was worth"
     : data.total - data.month < .005 ? "Worth " + money(data.month, data.about, true) + " since " + day(data.since, { day: "numeric", month: "long" })
     : "Worth " + money(data.month, data.about_month, true) + " this month, " + money(data.total, data.about, true) + " since " + since;
-  setMoney(VIEW ? line : line.firstChild, text);
+  setMoney(VIEW ? line : line.firstChild, text.split(", ").map(part => part.replace(/ /g, "\u00a0")).join(", "));  // a line can only end after the comma
   if (!VIEW) line.firstChild.disabled = !!data.counting;
 }
 
@@ -769,7 +769,7 @@ function openWorth() {
   $("worth").querySelector("tbody").replaceChildren(...rows);
   const notes = ["This is what the same work would cost at the API list prices of " + day(data.checked) + ". You pay by subscription, so it is not a bill.",
     data.about && "\"About\" means that a part is an estimate, because the records no longer have every detail.",
-    data.unpriced.length && "Not included, because there is no official price: " + data.unpriced.join(", ") + "."];
+    data.unpriced.length && "Not included, because there is no official price or no exact record: " + data.unpriced.join(", ") + "."];
   $("worth").querySelector(".notes").replaceChildren(...notes.filter(Boolean).map(text => el("p", "", text)));
   open($("worth"));
 }
