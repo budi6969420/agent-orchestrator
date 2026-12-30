@@ -186,6 +186,21 @@ The server stops by itself about 30 minutes after you close the window, and rest
 If the page loses its server, it says "Reconnecting" for 15 seconds, then "Disconnected" with the old data dimmed, and recovers on its own when the server is back.
 Codex or `agy` sessions that you start yourself are not shown.
 
+#### What the work is worth
+
+Every agent shows what its work would cost at the API list prices, and one line below the usage adds up this month and everything since the oldest record.
+You pay by subscription, so none of this is a bill.
+A click on an agent or on that line shows the details.
+
+- The numbers come from the records that Claude Code, Codex and `agy` keep on this PC, including sessions you started yourself.
+  Work from other devices, and runs whose session was not saved, are missing.
+- A chat and its subagents are counted separately, and a task that several engines tried shows the sum on its last attempt.
+- "About" marks an estimate, for example for older Claude work, of which only the token sums are left, and for Claude models in `agy`, which does not say what they wrote to the cache.
+- A model without an official price gets no amount, and the details name it as not included.
+- The panel of an ended task shows its share of the 5-hour limit, but only if no other work was recorded for that limit between two usage checks right before and after it.
+- `cost.sqlite` in the log folder keeps token counts per day, so the totals survive when the CLIs delete their records.
+  The first count runs in the background with low priority, and the line says so until it is done.
+
 #### Watch from other devices
 
 **Share** shows the same map, timeline and usage on a phone, another computer or a television in your network.
@@ -193,7 +208,7 @@ It is off until you switch it on, and other devices can only watch: the network 
 
 - Open the address from the Share panel on the other device, compare its 4-digit code in the panel and click Allow.
   Or send the link, which needs no code.
-- Other devices get titles, models, folder names, short states and whether memory is low, but no paths, web or e-mail addresses, commands, error texts, reports or rules.
+- Other devices get titles, models, folder names, short states, the amounts, their share of the 5-hour limit and whether memory is low, but no paths, web or e-mail addresses, commands, error texts, reports or rules.
   A task without a title of its own is shown by its type, because its title would be the start of the prompt.
   Removing a device that came in through the link also stops that link.
 - Sharing pauses in any network you did not switch it on in, and ignores virtual adapters.
@@ -329,6 +344,10 @@ When a CLI renames a flag, fix it there.
   The engine is then skipped with that model for 6 hours.
 - `memory` sets when memory counts as low, with `min_free_gb` and `min_commit_gb`.
 - `phone` sets the `model` and `effort` of the Claude that makes a call.
+- `prices` has the list prices in USD per million tokens, the day they were `checked`, and the official pages they come from.
+  If you correct one, also change `checked`, because the newer of this table and the one in `cost.py` wins.
+- `monthly_price_usd` is optional and maps `claude`, `codex` or `agy` to what you pay per month, for example `{"claude": 20}`.
+  The details then show how many times over the work of this month was worth that.
 - `login_check` and `quota_command` are optional and must not cost quota.
 - To stop using an engine, remove it from the lists under `routes`.
 
@@ -341,7 +360,7 @@ When a CLI renames a flag, fix it there.
 | `ORCH_PORT` | `4777`, the port of Dispo. Sharing uses the next one |
 
 Logs contain the full output of each engine, including code from your project.
-The attempt log records the calling Claude chat as `parent`, the engine conversation as `session`, and `resumed: true` for corrections.
+The attempt log records the calling Claude chat as `parent`, the engine conversation as `session`, what all attempts of one task share as `task`, and `resumed: true` for corrections.
 Run files older than 30 days are deleted.
 
 ## Good to know

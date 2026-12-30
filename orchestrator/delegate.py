@@ -179,10 +179,29 @@ def config_problems(cfg):
         bad.append("memory must map min_free_gb and min_commit_gb to numbers")
     if not isinstance(phone, dict) or any(not isinstance(v, str) or not v for v in phone.values()):
         bad.append("phone must map model and effort to names")
+    if not valid_prices(cfg.get("prices")):
+        bad.append("prices must have a checked date and map models to input, cached and output prices")
+    monthly = cfg.get("monthly_price_usd", {})
+    if not isinstance(monthly, dict) or any(k not in ("claude", *engines) or isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0 for k, v in monthly.items()):
+        bad.append("monthly_price_usd must map claude or an engine to positive numbers")
     prefs = cfg.get("preferences_files", [])
     if not isinstance(prefs, list) or any(not isinstance(p, str) or not p for p in prefs):
         bad.append("preferences_files must be a list of paths")
     return bad
+
+
+def valid_prices(prices):
+    """Whether cost.py can calculate with this table. Without one it uses its own."""
+    def numbers(price, *needed):
+        return all(name in price for name in needed) and all(
+            isinstance(n, (int, float)) and not isinstance(n, bool) and n >= 0 for name, n in price.items() if name != "long")
+
+    try:
+        return prices is None or bool(datetime.strptime(prices["checked"], "%Y-%m-%d")) and all(
+            numbers(p, "input", "cached", "output") and ("long" not in p or numbers(p["long"], "over", "input", "cached", "output"))
+            for p in prices["models"].values())
+    except (TypeError, KeyError, ValueError, AttributeError):
+        return False
 
 
 def valid_pools(pools):
@@ -516,11 +535,11 @@ def write_cooldowns(data):
         raise
 
 
-def log_attempt(task_type, cwd, title, model, attempt, output_path, parent, session=None, resumed=False, bench=False, titled=False):
+def log_attempt(task_type, cwd, title, model, attempt, output_path, parent, session=None, resumed=False, bench=False, titled=False, task=None):
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     line = {
         "time": stamp(), "task_type": task_type, "cwd": str(cwd), "title": title, "titled": titled, "model": model, **attempt,
-        "output_path": output_path, "parent": parent, "session": session,
+        "output_path": output_path, "parent": parent, "session": session, "task": task,
     }
     if resumed:
         line["resumed"] = True
@@ -977,6 +996,7 @@ def delegate(cfg, task_type, prompt, cwd, allow_dirty, title, only_engine=None, 
     attempts, stashes, warnings = [], [], []
     start = dirty = files = None  # before the first engine: the snapshot and what was dirty. After the last one: what changed
     unfinished, ran, warned = [], False, []
+    task = f"{datetime.now():%Y%m%d-%H%M%S-%f}-{os.getpid()}"  # what all attempts have in common
     parent = valid_session(os.environ.get("CLAUDE_CODE_SESSION_ID"))
 
     def record(engine, status, reason, duration=0.0, output_path=None, model=None, session=None, continued=False):
@@ -985,7 +1005,7 @@ def delegate(cfg, task_type, prompt, cwd, allow_dirty, title, only_engine=None, 
         if continued:
             attempts[-1]["continued"] = True
         log_attempt(task_type, cwd, title, model or requested_model, attempts[-1], output_path,
-                    parent, session or resume, bool(resume), bench, titled)
+                    parent, session or resume, bool(resume), bench, titled, task)
         if status == "auth":
             login = cfg["engines"][engine].get("login_command", f"the {engine} login command")
             warnings.append(f"{engine} is not logged in: run `{login}` in a terminal")
@@ -1028,7 +1048,7 @@ def delegate(cfg, task_type, prompt, cwd, allow_dirty, title, only_engine=None, 
         live.write_text(json.dumps({
             "id": run_id, "engine": engine, "model": model, "task_type": task_type, "title": title, "titled": titled, "cwd": str(cwd),
             "pid": os.getpid(), "started": started, "deadline": started + cfg["timeout_seconds"] + 60,
-            "stream": str(stream), "parent": parent,
+            "stream": str(stream), "parent": parent, "task": task,
         }), encoding="utf-8")
         ended, watcher = threading.Event(), None
         if not read_only and before is not None:
@@ -1099,7 +1119,7 @@ def delegate(cfg, task_type, prompt, cwd, allow_dirty, title, only_engine=None, 
         why = f"fell back after: {tried}" if tried else first
         if engine == SUBAGENT:
             handed = {"engine": SUBAGENT, "status": "handed_over", "reason": why, "duration_s": 0.0}
-            log_attempt(task_type, cwd, title, None, handed, None, parent, bench=bench, titled=titled)
+            log_attempt(task_type, cwd, title, None, handed, None, parent, bench=bench, titled=titled, task=task)
             return DELEGATE, {
                 "delegate_to": SUBAGENT, "task_type": task_type, "reason": why, "attempts": attempts,
                 "stash_refs": stashes, "warnings": warnings, **report(),

@@ -98,6 +98,12 @@ h2 { font-weight: 650; font-size: 1.1875rem; letter-spacing: -.012em; }
 .children .agent { padding: .625rem .875rem; column-gap: .625rem; font-size: .875rem; }
 .children .title { font-size: .9375rem; }
 .children .time { font-size: 1.0625rem; }
+.cost { display: block; min-width: 5.5rem; min-height: 1.35em; font-size: .8125rem; font-weight: 400; letter-spacing: 0; line-height: 1.35; color: var(--soft); }
+.point { font-variant-numeric: normal; }  /* it would get the width of a digit */
+@media (min-width: 640.02px) {  /* so that a third line under the time does not make the card taller */
+  .children .time { grid-row: 1 / 3; grid-column: 3; }
+  .children .steps { grid-column: 2; }
+}
 .usual { display: block; font-size: .8125rem; font-weight: 400; letter-spacing: 0; line-height: 1.35; color: var(--soft); white-space: normal; }
 .steps { min-width: 0; margin-top: .375rem; grid-column: 2 / -1; }
 .steps span { display: block; position: relative; padding-left: 1rem; color: var(--soft); }
@@ -149,6 +155,10 @@ h2 { font-weight: 650; font-size: 1.1875rem; letter-spacing: -.012em; }
 .pair .soft { font-size: .8125rem; }
 .also { margin-top: .875rem; color: var(--soft); font-size: .875rem; }
 .also b { color: var(--ink); font-weight: 600; }
+.worth { margin-top: 1.25rem; font-size: .875rem; color: var(--soft); }
+.worth button { min-height: 2.5rem; margin: -.625rem -.5rem; padding: .625rem .5rem; border: 0; border-radius: .375rem; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.worth button:disabled { cursor: default; }
+.worth button:not(:disabled):hover { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
 
 /* panels */
 .panel { width: min(30rem, 100vw); max-width: none; height: 100vh; height: 100dvh; max-height: none; margin: 0 0 0 auto; padding: 0; border: 0;
@@ -181,6 +191,19 @@ h2 { font-weight: 650; font-size: 1.1875rem; letter-spacing: -.012em; }
 .facts dd { margin: 0; }
 #agent-clock { font-variant-numeric: tabular-nums; }
 .facts small { display: block; font-size: .8125rem; color: var(--soft); }
+#agent-cost span { font-variant-numeric: tabular-nums; }
+#agent-cost .point { font-variant-numeric: normal; }
+#agent-cost small + small { margin-top: .375rem; }
+.sums { width: 100%; border-collapse: collapse; }
+.sums td { font-variant-numeric: tabular-nums; }
+.sums th, .sums td { padding: .5625rem 0 .5625rem 1rem; border-top: 1px solid var(--rule); font-weight: 400; text-align: right; vertical-align: top; white-space: nowrap; }
+.sums th:first-child { padding-left: 0; text-align: left; }
+.sums thead th { padding-top: 0; border: 0; font-size: .8125rem; color: var(--soft); }
+.sums tbody th { font-weight: 600; }
+.sums tr.all td { font-weight: 600; }
+.notes p + p { margin-top: .5rem; }
+.sums .more td { padding: 0 0 .5625rem; border: 0; font-size: .8125rem; font-variant-numeric: normal; color: var(--soft); text-align: left; white-space: normal; }
+.sums .noted > * { padding-bottom: 0; }
 .confirm { padding: .875rem 1rem 1rem; border-radius: .375rem; background: var(--lane); }
 .confirm .actions { margin-top: .75rem; }
 .confirm .button:not(.primary) { background: var(--track); }
@@ -250,6 +273,10 @@ h2 { font-weight: 650; font-size: 1.1875rem; letter-spacing: -.012em; }
 .tv.wide .agent .title { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .tv.wide .children .title { display: block; font-size: 1.05rem; white-space: nowrap; text-overflow: ellipsis; }
 .tv.wide .time { font-size: 1.05rem; line-height: 1.4; }
+.tv.wide .agent .time { display: contents; }  /* the amount stands below the time, beside the step */
+.tv.wide .time span:first-child { grid-area: 1 / 3; }
+.tv.wide .cost { grid-area: 2 / 3; min-width: 4.2rem; margin-top: .1rem; font-size: .95rem; line-height: 1.45; }
+.tv.wide .agent .steps { grid-area: 2 / 2; }
 .tv.wide .agent .steps { margin-top: .1rem; font-size: .95rem; }
 .tv.wide .agent .model, .tv.wide .usual, .tv.wide .earlier, .tv.wide .extra { display: none; }
 /* Below the agents one row holds the waiting chats and the button for more agents, then comes the last hour. */
@@ -361,6 +388,7 @@ h2 { font-weight: 650; font-size: 1.1875rem; letter-spacing: -.012em; }
     <section class="usage">
       <h2>Usage left<span class="checked" hidden></span></h2>
       <div id="usage"></div>
+      <p class="worth" hidden><button type="button" aria-haspopup="dialog"></button></p>
     </section>
   </main>
 </div>
@@ -393,6 +421,7 @@ h2 { font-weight: 650; font-size: 1.1875rem; letter-spacing: -.012em; }
       <dt>Project</dt><dd><span id="agent-project"></span><small id="agent-path"></small></dd>
       <dt>Model</dt><dd id="agent-model"></dd>
       <dt>Time</dt><dd><span id="agent-state"></span><span id="agent-clock"></span><small class="usual"></small></dd>
+      <dt>Cost</dt><dd id="agent-cost"></dd>
     </dl>
     <p id="agent-reason"></p>
     <div class="actions">
@@ -408,6 +437,16 @@ h2 { font-weight: 650; font-size: 1.1875rem; letter-spacing: -.012em; }
     </div>
     <section id="agent-report"><h3>Report</h3><pre class="report"></pre><p class="soft"></p></section>
     <section id="agent-steps"><h3>Last steps</h3><div class="steps"></div></section>
+  </div>
+  <p class="said" role="status"></p>
+</dialog>
+
+<dialog class="panel" id="worth" aria-labelledby="worth-title">
+  <div class="bar-top"><h2 id="worth-title">What the work was worth</h2><button type="button" class="button quiet close">Close</button></div>
+  <p class="lost"></p>
+  <div class="inside">
+    <table class="sums"><thead><tr><th></th><th scope="col">This month</th><th scope="col">Before</th><th scope="col">Together</th></tr></thead><tbody></tbody></table>
+    <div class="notes soft"></div>
   </div>
   <p class="said" role="status"></p>
 </dialog>
@@ -671,11 +710,77 @@ function placeRuns() {
   });
 }
 
+/* ---- what it was worth ---- */
+
+function money(usd, about, whole) {
+  if (usd < .01) return "under $0.01";
+  return (about ? "about $" : "$") + (usd >= 99.995 || whole && usd >= 9.995 ? Math.round(usd).toLocaleString("en-US") : usd.toFixed(2));
+}
+
+function setMoney(node, text) {
+  if (node.textContent !== text) node.replaceChildren(...text.split(/([.,])(?=\d)/).map((part, i) => i % 2 ? el("span", "point", part) : part));
+}
+
+const costText = cost => cost && cost.usd !== null ? money(cost.usd, cost.about) : "";
+const count = n => n < 1000 ? String(n) : n < 999500 ? (n / 1000).toFixed(n < 9950 ? 1 : 0) + "k" : (n / 1e6).toFixed(1) + "M";
+const day = (text, parts) => new Date(text + "T12:00").toLocaleDateString("en-GB", parts || { day: "numeric", month: "long", year: "numeric" });
+
+function showCost(a) {
+  const node = $("agent-cost"), cost = a.cost;
+  node.hidden = node.previousElementSibling.hidden = !cost || cost.usd === null && !cost.lines;
+  if (node.hidden) return;
+  const share = a.share === null || a.share === undefined ? "" : (a.share < 1 ? "Under 1%" : "About " + Math.round(a.share) + "%") + " of the 5-hour limit";
+  const lines = (cost.lines || []).map(l => modelName(l.model, l.engine) + ": " + [count(l.input) + " tokens in", l.cached && count(l.cached) + " from the cache",
+    l.written && count(l.written) + " into the cache", count(l.output) + " out"].filter(Boolean).join(", ") + (l.usd === null ? ", no official price" : cost.lines.length > 1 ? ", " + money(l.usd) : ""));
+  if (cost.lines) lines.push("At the API list prices of " + day(cost.checked) + ". You pay by subscription, so this is not a bill.");
+  sync(node, [costText(cost) || "Unknown", ...(share ? [share] : []), ...lines], (_, i) => i, () => el(node.childElementCount ? "small" : "span"), setMoney);
+}
+
+let worth = null;
+
+function showWorth(data) {
+  worth = data;
+  const line = document.querySelector(".worth"), since = data?.since && day(data.since, { month: "long", ...(data.since.slice(0, 4) !== String(new Date(now() * 1000).getFullYear()) && { year: "numeric" }) });
+  line.hidden = !data;
+  if (!data) return;
+  const text = data.counting ? "Counting what the work was worth"
+    : data.total - data.month < .005 ? "Worth " + money(data.month, data.about, true) + " since " + day(data.since, { day: "numeric", month: "long" })
+    : "Worth " + money(data.month, data.about_month, true) + " this month, " + money(data.total, data.about, true) + " since " + since;
+  setMoney(VIEW ? line : line.firstChild, text);
+  if (!VIEW) line.firstChild.disabled = !!data.counting;
+}
+
+function openWorth() {
+  const data = worth;
+  const cells = (month, before, monthAbout, about) => [money(month, monthAbout, true), money(before, about, true), money(month + before, about || monthAbout, true)]
+    .map((text, i) => {
+      const cell = el("td");
+      setMoney(cell, [month, before, month + before][i] ? text : "-");
+      return cell;
+    });
+  const rows = data.engines.flatMap(e => {
+    const note = el("td", "", "Since " + day(e.since) + (e.price ? ", worth " + (e.month / e.price).toFixed(1) + " times its price this month" : ""));
+    note.colSpan = 4;
+    return [el("tr", "noted", el("th", "", LANES[e.engine] || e.engine), ...cells(e.month, e.before, e.about_month, e.about)), el("tr", "more", note)];
+  });
+  if (data.engines.length > 1) {
+    rows.push(el("tr", "all", el("th", "", "All"), ...cells(data.month, data.total - data.month, data.about_month, data.about)));
+  }
+  $("worth").querySelector("tbody").replaceChildren(...rows);
+  const notes = ["This is what the same work would cost at the API list prices of " + day(data.checked) + ". You pay by subscription, so it is not a bill.",
+    data.about && "\"About\" means that a part is an estimate, because the records no longer have every detail.",
+    data.unpriced.length && "Not included, because there is no official price: " + data.unpriced.join(", ") + "."];
+  $("worth").querySelector(".notes").replaceChildren(...notes.filter(Boolean).map(text => el("p", "", text)));
+  open($("worth"));
+}
+
+document.querySelector(".worth button").onclick = openWorth;
+
 /* ---- agents ---- */
 
 function newAgent(a) {
   const button = el("button", "agent " + a.engine, logo(a.engine, a.kind === "session" ? 22 : 18),
-    el("span", "", el("span", "title"), el("span", "model")), el("span", "time", el("span"), el("small", "usual")), el("span", "steps"));
+    el("span", "", el("span", "title"), el("span", "model")), el("span", "time", el("span"), el("small", "cost"), el("small", "usual")), el("span", "steps"));
   button.type = "button";
   button.setAttribute("aria-haspopup", "dialog");
   button.onclick = () => openAgent(button.agent);
@@ -702,7 +807,7 @@ const UNCHANGED = "No file changed yet after 5 minutes";
 function showSteps(button) {
   const a = button.agent, list = button.querySelector(".steps");
   const text = hasEnded(a) ? endText(a) : a.waitingFor ? "Waiting for " + a.waitingFor : last(a.steps) || "Starting";
-  const lines = !a.unchanged || hasEnded(a) ? [text] : oneScreenOnly() ? [UNCHANGED] : [UNCHANGED, text];
+  const lines = !a.unchanged || hasEnded(a) ? [text] : oneScreenOnly() ? ["No file changed yet"] : [UNCHANGED, text];
   sync(list, lines, (_, i) => i, () => el("span"), setText);
 }
 
@@ -715,7 +820,8 @@ function updateAgent(button, a, parent) {
   const model = modelName(a.model, a.engine);
   setText(button.querySelector(".model"), a.kind === "subagent" ? "Subagent, " + model
     : parent && cwdKey(parent.cwd) === cwdKey(a.cwd) ? model : folder(a.cwd) + ", " + model);
-  const [clock, usual] = button.querySelector(".time").children;
+  const [clock, cost, usual] = button.querySelector(".time").children;
+  setMoney(cost, costText(a.cost));
   if (a.state === "working" || a.state === "waiting") clock.dataset.since = a.since;
   else {
     delete clock.dataset.since;
@@ -1108,6 +1214,7 @@ function showAgent(a) {
   usual.hidden = !(a.usual && a.state === "working");
   if (usual.hidden) delete usual.dataset.usual;
   else Object.assign(usual.dataset, { usual: a.usual, from: a.since });
+  showCost(a);
   $("agent-reason").hidden = !(ended ? a.reason && a.status !== "stopped" : a.unchanged);
   setText($("agent-reason"), ended ? a.reason || "" : UNCHANGED + ".");
   $("open-folder").hidden = VIEW || !a.cwd;
@@ -1461,6 +1568,7 @@ async function poll() {
     showAgents(data.agents, data.history);
     setText($("open-share"), data.asking ? "Share, " + data.asking + " waiting" : "Share");
     showUsage(data.usage);
+    showWorth(data.worth);
     showLive();
     showActions();
     if (again) openAgain(data.agents);

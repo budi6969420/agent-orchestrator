@@ -21,11 +21,13 @@ import threading
 import time
 import urllib.request
 import webbrowser
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+import cost
 import delegate as d
 import learn
 import memory
@@ -57,6 +59,9 @@ CALLING = d.LOG_DIR / "calling.json"  # the call that is running or was the last
 CALL_KINDS = ("memory", "question", "finished")
 CALL_PAUSE_SECONDS = 120
 MIN_BATTERY = 30  # percent, below that the PC may go to sleep although a television shows the page
+KEEP_USAGE_SECONDS = 600  # how long the last numbers of an account stay while checks bring none
+COUNT_SECONDS = 5  # how often new work is added to what everything cost
+READING_SECONDS = 150  # a usage check this long before or after a run still counts as fresh
 LOOK_AGAIN_SECONDS = 300  # how often the biggest programs are looked up while memory is low
 
 
@@ -346,6 +351,18 @@ def naming(run):
     return {"task_type": run.get("task_type"), "titled": run.get("titled") is True}
 
 
+FOREVER = 1e12
+
+
+def session_of(stream):
+    """The conversation of a run that is still going, which its engine names at the start."""
+    try:
+        with open(run_file(stream) or "", encoding="utf-8", errors="replace") as f:
+            return d.read_result(0, f.read(64 * 1024), "", None)[3]
+    except OSError:
+        return None
+
+
 def delegated_agents(past):
     found = []
     for path in (d.LOG_DIR / "active").glob("*.json"):
@@ -358,7 +375,8 @@ def delegated_agents(past):
             "delegate", run["engine"], run.get("model") or model, run["title"], run["cwd"], "working", run["started"],
             steps, run["id"], run.get("parent"),
         ))
-        found[-1].update(usual=usual_time(past, run["engine"], run.get("task_type")), unchanged=path.with_suffix(".unchanged").exists(), **naming(run))
+        found[-1].update(usual=usual_time(past, run["engine"], run.get("task_type")), unchanged=path.with_suffix(".unchanged").exists(), **naming(run),
+                         task=run.get("task"), work=(session_of(run["stream"]), run["started"] - 1, FOREVER))
     phoning = load(CALLING)
     if phoning and on_the_phone(phoning):
         found.append(agent("call", "claude", None, "Calling you", str(phoning.get("cwd") or ""), "working", phoning["started"],
@@ -476,6 +494,11 @@ FAILURES = {
 }
 
 
+def work_of(row):
+    """(conversation, start, end) of an ended run. The log only has whole seconds."""
+    return row["session"], row["start"] - 1, row["end"] + 1
+
+
 def ended_run(row):
     ok = row["status"] == "success"
     until = re.match(r"cooldown until (\S+): ", row["reason"] or "") if row["status"] == "rate_limit" else None
@@ -484,7 +507,7 @@ def ended_run(row):
                 "done" if ok else "failed", row["start"], [], row["id"], row["parent"]),
         "duration": row["duration_s"], "status": row["status"], "reason": None if ok else one_line(row["reason"]),
         "failure": FAILURES.get(row["status"]), "until": learn.parse_timestamp(until[1]) if until else None,
-        **naming(row),
+        **naming(row), "task": row["task"], "work": work_of(row),
     }
 
 
@@ -498,7 +521,7 @@ def finished(past, agents):
 def history():
     rows = []
     for line in tail(d.LOG_DIR / "delegate.log.jsonl")[::-1]:
-        row = {k: line.get(k) for k in ("time", "engine", "model", "title", "titled", "task_type", "cwd", "status", "reason", "duration_s", "parent")}
+        row = {k: line.get(k) for k in ("time", "engine", "model", "title", "titled", "task_type", "cwd", "status", "reason", "duration_s", "parent", "session", "task")}
         try:
             row["end"] = datetime.fromisoformat(row["time"]).timestamp()
             row["start"] = row["end"] - row["duration_s"]
@@ -588,34 +611,59 @@ def last_hour(agents, past):
 class Usage:
     def __init__(self):
         self.lock, self.busy, self.accounts, self.at = threading.Lock(), False, {}, 0
+        self.cfg, self.readings = {}, deque(maxlen=2000)  # (asked, answered, engine, percent left, label, reset time) of the 5-hour limits
 
     def get(self, oldest=USAGE_SECONDS):
         with self.lock:
             if not self.busy and time.time() - self.at > (USAGE_LOW_MEMORY_SECONDS if spare.watch.low else oldest):
                 self.busy = True
                 threading.Thread(target=self.refresh, daemon=True).start()
-            return {"accounts": list(self.accounts.values()), "at": self.at}
+            # The page shows one time for all accounts, so it is the one of the oldest numbers.
+            return {"accounts": list(self.accounts.values()), "at": min([self.at, *(a["at"] for a in self.accounts.values() if a.get("kept"))])}
 
     def show(self, key, name, rows):
         with self.lock:
+            old = self.accounts.get(key)
+            definite = any(isinstance(r, tuple) or r.startswith(("not installed", "not signed in")) for r in rows)
+            if old and old["windows"] and not definite and time.time() - old["at"] <= KEEP_USAGE_SECONDS:
+                old["kept"] = True
+                return
             self.accounts[key] = {
-                "name": name,
+                "name": name, "at": time.time(),
                 "windows": [{"left": r[0], "label": r[1], "resets": r[2]} for r in rows if isinstance(r, tuple)],
                 "note": " ".join(r for r in rows if isinstance(r, str)),
             }
+
+    def check(self, cfg, key, name):
+        asked, rows = time.time(), d.account_usage(cfg, key)
+        self.show(key, name, rows)
+        self.readings.extend((asked, time.time(), key, *row) for row in rows if isinstance(row, tuple) and row[1].endswith("5h"))
+
+    def share(self, a, work):
+        """How much of the 5-hour limit an ended run used, or None unless it was alone between two fresh checks of the same window."""
+        if a["engine"] not in self.cfg.get("engines", {}):
+            return None
+        start, end = min(since for _, since, _ in work) + 1, max(until for _, _, until in work) - 1
+        pool = d.pool_of(self.cfg, a["engine"], a["model"])
+        rows = [r for r in list(self.readings) if r[2] == a["engine"] and (not pool or re.search(pool["quota_row_pattern"], r[4], re.I))]
+        before = next((r for r in rows[::-1] if start - READING_SECONDS <= r[0] and r[1] <= start), None)
+        after = next((r for r in rows if end <= r[0] and r[1] <= end + READING_SECONDS), None)
+        if not before or not after or not before[5] or before[5] != after[5] or after[3] > before[3]:
+            return None
+        return before[3] - after[3] if costs.alone(a["engine"], pool["model"] if pool else "", before[0], after[1], work) else None
 
     def refresh(self):
         """Ask all accounts at once and show each as soon as it answers. Claude takes about 15 seconds."""
         try:
             cfg = d.load_config()
-            names = d.account_names(cfg)
+            names, self.cfg = d.account_names(cfg), cfg
             with self.lock:
                 self.accounts = {key: a for key, a in self.accounts.items() if key in names}
             if not self.accounts:
                 for key, name in names.items():
                     self.show(key, name, ["Checking"])
             with ThreadPoolExecutor(len(names)) as pool:
-                list(pool.map(lambda key: self.show(key, names[key], d.account_usage(cfg, key)), names))
+                list(pool.map(lambda key: self.check(cfg, key, names[key]), names))
         except Exception as e:  # a broken config must not leave the page loading forever
             self.show("error", "Usage", [str(e)])
         finally:
@@ -625,6 +673,36 @@ class Usage:
 
 usage = Usage()
 idle_rounds = 0  # checks since the last request, so time the PC slept does not count
+
+
+# ---------------------------------------------------------------- what it was worth
+
+costs = cost.Costs()
+
+
+def with_costs(agents, past):
+    """Add what each agent's work cost. The attempts of one task are one amount, on the last of them."""
+    tasks = [(a, a.pop("task", None), a.pop("work", None) or (a["id"], 0, FOREVER)) for a in agents]
+    for a, task, work in tasks:
+        work = [work]
+        if task:
+            attempts = [r for r in past if r["task"] == task and r["id"] != a["id"]]
+            if any(r["duration_s"] >= 1 and r["start"] > a["since"] for r in attempts) or any(t == task and b["since"] > a["since"] for b, t, _ in tasks):
+                continue
+            work += map(work_of, attempts)
+        found = a["cost"] = costs.of_task(work)
+        if found and a["kind"] == "delegate" and a["state"] != "working" and len(found["lines"]) == 1:
+            a["share"] = usage.share(a, work)
+    return agents
+
+
+def keep_counting():
+    while True:
+        try:
+            cost.update()
+        except Exception:
+            pass  # the next round tries again
+        time.sleep(COUNT_SECONDS if idle_rounds * CHECK_SECONDS < 60 else 60)
 
 
 def page_version():
@@ -637,13 +715,15 @@ def page_version():
 def state():
     past = history()
     agents = claude_agents() + delegated_agents(past)
-    agents = [{**a, "title": one_line(a["title"], 160), "steps": [one_line(step, 160) for step in a["steps"]]}
-              for a in agents + finished(past, agents)]
+    agents = [{**a, "title": one_line(a["title"], 160), "steps": [one_line(step, 160) for step in a["steps"]],
+               "cost": a.get("cost") and {k: a["cost"][k] for k in ("usd", "about")}}
+              for a in with_costs(agents + finished(past, agents), past)]
     return {
         "app": APP, "page": page_version(), "now": time.time(), "agents": agents,
-        "history": [{k: v for k, v in row.items() if k != "output"} for row in past[:HISTORY]],
+        "history": [{k: v for k, v in row.items() if k not in ("output", "session", "task")} for row in past[:HISTORY]],
         "runs": last_hour(agents, past), "usage": usage.get(), "asking": len(sharing.still_waiting()),
         "memory": spare.line(),
+        "worth": costs.worth(),
     }
 
 
@@ -654,8 +734,11 @@ def find_agent(ident):
     """Return (agent, its log row), also for a run that is no longer on the map. Either can be None."""
     past = history()
     row = next((r for r in past if r["id"] == ident), None)
-    found = next((a for a in claude_agents() + delegated_agents(past) if a["id"] == ident), None)
-    return found or (ended_run(row) if row else None), row
+    agents = claude_agents() + delegated_agents(past)
+    found = next((a for a in agents if a["id"] == ident), None) or (ended_run(row) if row else None)
+    if found:
+        with_costs([found, *(a for a in agents if a is not found)], past)
+    return found, row
 
 
 def answer_of(path):
@@ -814,7 +897,7 @@ def stop_run(data):
                    "duration_s": round(max(time.time() - started, 0.1), 1)}
         model = run.get("model") or activity(run_file(run["stream"]) or "")[1]
         d.log_attempt(run.get("task_type"), run["cwd"], run["title"], model, attempt, run["stream"], run.get("parent"),
-                      titled=run.get("titled") is True)
+                      session_of(run["stream"]), titled=run.get("titled") is True, task=run.get("task"))
     d.discard(live)  # the marker in running/ stays, as after any kill: the next run must not take half-finished edits for the user's
     return {}
 
@@ -1040,7 +1123,7 @@ def watch():
     Returns True for an update, once the files stayed the same for one check, so a half finished install is not started.
     """
     global idle_rounds
-    files = [Path(__file__), HERE / "delegate.py", HERE / "learn.py", HERE / "memory.py", HERE / "share.py"]
+    files = [Path(__file__), HERE / "cost.py", HERE / "delegate.py", HERE / "learn.py", HERE / "memory.py", HERE / "share.py"]
 
     def versions():
         try:
@@ -1081,6 +1164,7 @@ def serve():
     threading.Thread(target=stop, daemon=True).start()
     threading.Thread(target=keep_sharing, daemon=True).start()
     threading.Thread(target=spare.keep_checking, daemon=True).start()
+    threading.Thread(target=keep_counting, daemon=True).start()
     server.serve_forever()
     sharing.lock.acquire()  # for good, so that nothing opens it again
     sharing.close()

@@ -17,6 +17,7 @@ TARGET = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
 FILES = (
     "orchestrator/delegate.py",
     "orchestrator/bench.py",
+    "orchestrator/cost.py",
     "orchestrator/learn.py",
     "orchestrator/projects.py",
     "orchestrator/memory.py",

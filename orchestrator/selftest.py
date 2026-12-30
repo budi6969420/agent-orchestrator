@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import bench
+import cost
 import dashboard
 import delegate as d
 import done
@@ -303,6 +304,8 @@ def first_choice_succeeds(s):
 def rate_limit_cools_down_and_falls_back(s):
     code, r = s.run(codex="429")
     assert (code, r["engine_used"], statuses(r)) == (0, "agy", ["rate_limit", "success"]), r
+    tasks = [json.loads(line)["task"] for line in (s.logs / "delegate.log.jsonl").read_text().splitlines()]
+    assert len(tasks) == 2 and tasks[0] and tasks[0] == tasks[1], "both attempts are one task"
     assert 3500 < s.cooldown_left() <= 3600, s.cooldown_left()
     assert statuses(s.run()[1]) == ["cooldown", "success"]
     assert s.run("--clear-cooldown", "all")[1]["cooldowns"] == {}
@@ -603,7 +606,7 @@ def ended_runs_and_usual_time(s):
 
     def row(**changes):
         r = {"engine": "codex", "model": None, "title": "T", "task_type": WRITE, "cwd": None, "status": "success", "reason": "ok",
-             "duration_s": 60, "parent": "chat", "id": "r", "end": t - 600, **changes}
+             "duration_s": 60, "parent": "chat", "id": "r", "end": t - 600, "session": None, "task": None, **changes}
         return {**r, "start": r["end"] - r["duration_s"]}
 
     past = [row(id="ok", end=t - 30, duration_s=492), row(id="bad", end=t - 60, status="timeout", reason="no result\n  after 30s"),
@@ -633,7 +636,7 @@ def idle_counts_checks_not_the_clock(s):
 def dashboard_replaces_itself_after_an_update(s):
     app, port, pidfile = s.tmp / "app", free_port(), s.tmp / "pid"
     app.mkdir()
-    for name in ("delegate.py", "learn.py", "memory.py", "share.py", "dashboard.html"):
+    for name in ("cost.py", "delegate.py", "learn.py", "memory.py", "share.py", "dashboard.html"):
         shutil.copy(HERE / name, app / name)
     # The copy writes its process number once it noted the file versions.
     code = (HERE / "dashboard.py").read_text(encoding="utf-8").replace(
@@ -973,7 +976,7 @@ def runs_stop_only_when_it_is_that_run(s):
             run.wait(10)
             wait_for(lambda: not dashboard.alive(engine))
             row = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])
-            assert (row["status"], row["reason"], row["engine"], row["parent"]) == ("stopped", "Stopped from Dispo", "codex", "chat-1"), row
+            assert (row["status"], row["reason"], row["engine"], row["parent"], row["task"]) == ("stopped", "Stopped from Dispo", "codex", "chat-1", real["task"]), row
             assert not live.exists() and marker.exists(), "a killed write run keeps its marker"
             shown = next(a for a in hub.get("/api/state")["agents"] if a["id"] == real["id"])
             assert (shown["state"], shown["status"]) == ("failed", "stopped"), shown
@@ -1108,7 +1111,7 @@ import share
 chat = {"id": "x", "kind": "session", "engine": "claude", "title": "Fix it", "cwd": os.path.expanduser("~"), "state": "working", "since": 1, "steps": [], "parent": None}
 run = {**chat, "kind": "delegate", "title": "secret prompt", "task_type": "code_review_second_opinion", "titled": False}
 usage = {"at": 1, "accounts": [{"name": "Codex", "note": "Signed in as bob@example.com", "windows": []}]}
-state = {"app": "a", "page": "p", "now": 1, "memory": "", "agents": [chat, run], "runs": [{**run, "start": 1, "end": 2}],
+state = {"app": "a", "page": "p", "now": 1, "memory": "", "worth": None, "agents": [chat, run], "runs": [{**run, "start": 1, "end": 2}],
          "history": [{**run, "status": "success", "end": 2}], "usage": usage}
 print(json.dumps([[share.scrub(text) for text in json.load(sys.stdin)], share.reduced(state)]))
 """
@@ -1138,7 +1141,8 @@ def free_text_on_the_network_page_is_scrubbed(s):
 def network_page_only_shows(s):
     chat = add_chat(s, cwd=s.tmp / "secret-place" / "shop")
     with open(chat, "a", encoding="utf-8") as f:
-        f.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Grep", "input": {"pattern": "hunter2"}}]}}) + "\n")
+        f.write(json.dumps({"type": "assistant", "timestamp": utc(5), "message": {
+            "id": "one", "model": "claude-opus-5-6", "usage": {"input_tokens": 250000, "output_tokens": 0}, "content": [{"type": "tool_use", "name": "Grep", "input": {"pattern": "hunter2"}}]}}) + "\n")
     for step in ("Grep hunter2", "The error was hunter2", "Reading the hunter2 file", "Searching the web hunter2", "Editing a.py, hunter2"):
         assert share.public_step(step) == "Working", step
     assert share.public_step("Editing cart.ts") == "Editing cart.ts" and share.public_step("Running x") == "Running a command"
@@ -1177,8 +1181,11 @@ def network_page_only_shows(s):
         assert code == 200 and 'name="token" content=""' in text and hub.token not in text and hub.visit("/font.woff2", cookie)[0] == 200 == hub.visit("/dispo.webmanifest", cookie)[0]
         for path in paths[5:9] + ("/x",):
             assert hub.visit(path, cookie)[0] == 404, path
+        wait_for(lambda: hub.get("/api/state")["worth"].get("engines"))
         code, text, _, _ = hub.visit("/api/state", cookie)
         state = json.loads(text)
+        assert next(a["cost"] for a in state["agents"] if a["id"] == "chat-1") == {"usd": 1, "about": False}, "no tokens and no models"
+        assert state["worth"].keys() == {"month", "total", "since", "about_month", "about"} and hub.get("/api/agent?id=chat-1")["cost"]["lines"][0]["input"] == 250000
         assert code == 200 and "secret-place" not in text and "hunter2" not in text and "deploy" not in text, text
         assert {a["title"]: a["steps"] for a in state["agents"]} == {"chat-1": ["Working"], "Look at": ["Running a command"], "Tests and debugging": []}, state
         assert [a["title"] for a in state["agents"] if a["unchanged"]] == ["Look at"], state
@@ -1350,7 +1357,7 @@ ASK = r"""
 import http.client, os, sys, threading, time
 sys.path.insert(0, sys.argv[1])
 import dashboard, share
-empty = {"app": "a", "page": "p", "now": 1, "memory": "", "agents": [], "runs": [], "history": [], "usage": {"at": 1, "accounts": []}}
+empty = {"app": "a", "page": "p", "now": 1, "memory": "", "worth": None, "agents": [], "runs": [], "history": [], "usage": {"at": 1, "accounts": []}}
 x = dashboard.sharing = share.Share(0, lambda: b"page", None, lambda: empty, lambda just_now: None)
 x.settings.update(on=True, networks=["Home"])
 share.find_network, share.addresses = lambda: ("127.0.0.1", "Home"), lambda: {"127.0.0.1"}
@@ -1482,6 +1489,249 @@ assert not looks(119, True) and looks(2)
 """
     r = subprocess.run([sys.executable, "-c", check, str(HERE)], env=s.env, capture_output=True, text=True, creationflags=d.NO_WINDOW)
     assert r.returncode == 0, r.stderr
+
+
+COSTS = r"""
+import json, os, sqlite3, sys, time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import cost, delegate as d
+chats, sessions, talks = Path(os.environ["CLAUDE_CONFIG_DIR"], "projects", "p"), Path(os.environ["CODEX_HOME"], "sessions"), Path.home() / ".gemini" / "antigravity-cli" / "conversations"
+for folder in (chats, sessions, talks):
+    folder.mkdir(parents=True)
+prices = {"checked": "2100-01-01", "models": {
+    "claude-a": {"input": 10, "cached": 1, "write_5m": 20, "write_1h": 30, "output": 100, "fast": 2}, "claude-b": {"input": 1, "cached": 1, "output": 1},
+    "gpt-a": {"input": 10, "cached": 1, "output": 100, "long": {"over": 1000, "input": 20, "cached": 2, "output": 200}}, "gemini-a": {"input": 10, "cached": 1, "output": 100}}}
+cfg = {**json.loads(Path(sys.argv[1], "routes.json").read_text(encoding="utf-8")), "prices": prices, "monthly_price_usd": {"claude": 5}}
+d.ROUTES.write_text(json.dumps(cfg))
+NOW, ALL, worth = time.time(), 1e12, cost.Costs()
+
+def utc(at): return datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+def said(ident, output, at=NOW, model="claude-a", **usage):
+    return json.dumps({"type": "assistant", "timestamp": utc(at), "message": {"id": ident, "model": model, "usage": {"input_tokens": 0, "output_tokens": output, **usage}}}) + "\n"
+
+def told(total, new, cached, output, at=NOW):  # what Codex writes after a request
+    usage = {"input_tokens": new + cached, "cached_input_tokens": cached, "output_tokens": output, "total_tokens": new + cached + output}
+    return json.dumps({"type": "event_msg", "timestamp": utc(at), "payload": {"type": "token_count", "info": {"total_token_usage": {"total_tokens": total}, "last_token_usage": usage}}}) + "\n"
+
+def turn(model="gpt-a"):
+    return json.dumps({"type": "event_msg", "timestamp": utc(NOW), "payload": {"type": "task_started"}}) + "\n" + json.dumps({"type": "turn_context", "timestamp": utc(NOW), "payload": {"model": model}}) + "\n"
+
+def write(path, *lines, mode="a"):
+    with open(path, mode, newline="") as f:
+        f.write("".join(lines))
+
+def dollars(*parts):  # of whole conversations, in millionths
+    found = worth.of_task([(p, 0, ALL) if isinstance(p, str) else p for p in parts])
+    return found and found["usd"] and round(found["usd"] * 1e6)
+
+def total(): return round(worth.worth()["total"] * 1e6)
+
+"""
+
+
+def count_costs(s, check):
+    r = subprocess.run([sys.executable, "-c", COSTS + check, str(HERE)], env=s.env, capture_output=True, text=True, creationflags=d.NO_WINDOW)
+    assert r.returncode == 0, r.stderr
+
+
+def each_claude_request_costs_once(s):
+    count_costs(s, r"""
+split = {"cache_creation_input_tokens": 5, "cache_creation": {"ephemeral_5m_input_tokens": 3, "ephemeral_1h_input_tokens": 2}}
+assert worth.worth() == {"counting": True}
+write(chats / "chat.jsonl", said("one", 1), said("one", 4, input_tokens=3, cache_read_input_tokens=7, **split), said("one", 4), said("quick", 1, speed="fast"), said("two", 1)[:-9])
+write(chats / "agent-x.jsonl", said("one", 4, input_tokens=3, cache_read_input_tokens=7, **split), said("three", 2))
+os.utime(chats / "agent-x.jsonl", (1, 1))
+cost.update()
+one = 3 * 10 + 7 * 1 + 3 * 20 + 2 * 30 + 4 * 100
+assert dollars("chat") == one + 200 and dollars("agent-x") == 200, "a copy belongs to the chat it came from, half a line has to wait"
+write(chats / "chat.jsonl", said("two", 1)[-9:])
+cost.update()
+assert dollars("chat") == one + 300 and total() == one + 500
+
+# The totals of a message leave out its advisor.
+steps = [{"type": "message", "input_tokens": 1, "output_tokens": 1}, {"type": "advisor_message", "model": "claude-b", "input_tokens": 900, "output_tokens": 9}]
+write(chats / "advised.jsonl", said("four", 1, input_tokens=1, iterations=steps))
+write(chats / "strange.jsonl", "[1]\n", '{"type": "assistant", "message": {"usage": 5}}\n', said("five", 1, NOW - 9, "claude-new"), said("six", 1))
+cost.update()
+assert dollars("advised") == 110 + 909
+found = worth.of_task([("strange", 0, ALL)])
+assert found["usd"] is None and [line["usd"] is None for line in found["lines"]] == [True, False], "without a price there is no amount, and never 0"
+assert worth.worth()["unpriced"] == ["claude-new"] and dollars("nothing") is None
+
+before = total()
+for path in chats.iterdir():
+    path.unlink()
+cost.update()
+assert total() == before and dollars("chat") == one + 300, "it stays when Claude Code deletes a transcript"
+""")
+
+
+def codex_sessions_cost_what_is_new_in_them(s):
+    count_costs(s, r"""
+ident = "00000000-0000-0000-0000-00000000000%d"
+file = sessions / f"rollout-{ident % 1}.jsonl"
+write(file, turn(), told(100, 50, 40, 10, NOW - 500), told(100, 50, 40, 10, NOW - 499))
+cost.update()
+assert dollars(ident % 1) == 500 + 40 + 1000, "a repeated total is no new request"
+write(file, turn(), told(1300, 901, 100, 10, NOW - 100))
+cost.update()
+assert dollars((ident % 1, NOW - 200, ALL)) == 901 * 20 + 200 + 2000, "a resumed session costs only what is new, long requests have their own price"
+assert dollars((ident % 1, 0, NOW - 200)) == 1540 and dollars(ident % 1) == 1540 + 20220
+
+write(sessions / f"rollout-{ident % 2}.jsonl", told(1300, 901, 100, 10), turn(), told(1311, 1, 0, 10))
+cost.update()
+assert dollars(ident % 2) == 1010, "the first total came from another session"
+
+# Codex compresses old sessions. One raw block is a valid zstd file.
+data = file.read_bytes()
+write(file, turn(), told(1400, 0, 0, 1))
+data = file.read_bytes()
+file.unlink()
+packed = b"\x28\xb5\x2f\xfd\xa0" + len(data).to_bytes(4, "little") + (len(data) << 3 | 1).to_bytes(3, "little") + data
+file.with_name(file.name + ".zst").write_bytes(packed)
+(sessions / f"rollout-{ident % 3}.jsonl.zst").write_bytes(packed)
+with sqlite3.connect(sessions.parent / "state_5.sqlite") as db:
+    db.execute("create table threads (id text, model text, created_at integer, tokens_used integer)")
+    db.execute("insert into threads values (?, 'gpt-a', ?, 1000)", (ident % 3, NOW))
+db.close()
+before = dollars(ident % 1)
+cost.update()
+able = sys.version_info >= (3, 14) or cost.unpacker()
+assert dollars(ident % 1) == before + 100 * bool(able), "it is still the same session"
+found = worth.of_task([(ident % 3, 0, ALL)])
+assert found["usd"] > 0 and found["about"] == (not able), found
+""")
+
+
+def several_attempts_are_one_amount(s):
+    count_costs(s, r"""
+import dashboard
+def row(ident, engine, session, start, seconds, task="t"):
+    return {"id": ident, "engine": engine, "model": "m", "title": ident, "cwd": "/x", "status": "success", "reason": "", "parent": "chat", "task_type": "review",
+            "start": start, "end": start + seconds, "duration_s": seconds, "session": session, "task": task, "titled": True}
+session = "00000000-0000-0000-0000-000000000001"
+write(sessions / f"rollout-{session}.jsonl", turn(), told(10, 0, 0, 1, NOW - 900), told(20, 0, 0, 2, NOW - 100))
+write(chats / "chat.jsonl", said("one", 5, NOW - 50))
+write(chats / "agent-a.jsonl", said("two", 1, NOW - 50))
+cost.update()
+past = [row("second", "codex", session, NOW - 120, 60), row("first", "codex", session, NOW - 1000, 200), row("skipped", "agy", None, NOW - 1001, 0), row("other", "codex", None, NOW - 2000, 60, None)]
+agents = [dashboard.agent("session", "claude", None, "", "/x", "working", NOW, [], "chat"), dashboard.agent("subagent", "claude", None, "", "/x", "working", NOW, [], "agent-a", "chat")]
+shown = {a["id"]: a.get("cost") and round(a["cost"]["usd"] * 1e6) for a in dashboard.with_costs(agents + [dashboard.ended_run(r) for r in past], past)}
+assert shown == {"chat": 500, "agent-a": 100, "second": 300, "first": None, "skipped": None, "other": None}, shown
+""")
+
+
+def share_of_the_limit_needs_the_window_alone(s):
+    count_costs(s, r"""
+import dashboard
+session, usage = "00000000-0000-0000-0000-000000000001", dashboard.usage
+usage.cfg = cfg
+agent = {"engine": "codex", "model": "gpt-a"}
+work = [(session, NOW - 601, NOW - 299)]  # a run from 600 to 300 seconds ago
+write(sessions / f"rollout-{session}.jsonl", turn(), told(10, 0, 0, 1, NOW - 400))
+cost.update()
+def share(*readings):
+    usage.readings.clear()
+    usage.readings.extend((NOW - ago - 2, NOW - ago, "codex", left, "5h", reset) for ago, left, reset in readings)
+    return usage.share(agent, work)
+assert share((610, 80, "9pm"), (290, 76, "9pm")) == 4
+assert share((610, 80, "9pm"), (400, 78, "9pm"), (290, 76, "9pm"), (100, 50, "9pm")) == 4, "the checks right before and after"
+for reason, readings in {"another window": [(610, 80, "9pm"), (290, 99, "2am")], "it began anew": [(610, 80, "9pm"), (290, 90, "9pm")], "no reset time": [(610, 80, ""), (290, 76, "")],
+                         "too old": [(800, 80, "9pm"), (290, 76, "9pm")], "too late": [(610, 80, "9pm"), (100, 76, "9pm")], "only one": [(610, 80, "9pm")]}.items():
+    assert share(*readings) is None, reason
+write(sessions / "rollout-00000000-0000-0000-0000-000000000002.jsonl", turn(), told(10, 0, 0, 1, NOW - 295))
+cost.update()
+assert share((610, 80, "9pm"), (290, 76, "9pm")) is None, "another session used the limit too"
+""")
+
+
+def totals_follow_the_local_month(s):
+    count_costs(s, r"""
+def day(ago): return (datetime.now() - timedelta(days=ago)).strftime("%Y-%m-%d")
+midnight = datetime.now().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+write(chats / "chat.jsonl", said("last", 1, midnight.timestamp() - 1), said("first", 10, midnight.timestamp() + 1))
+# Claude Code counted both requests in its own sums, and more from the time before.
+known, old = {"claude-a": 1}, (midnight - timedelta(days=70)).strftime("%Y-%m-%d")
+(chats.parent.parent / "stats-cache.json").write_text(json.dumps({"firstSessionDate": f"{old}T12:00:00.000Z", "lastComputedDate": datetime.now().strftime("%Y-%m-%d"),
+    "dailyModelTokens": [{"date": (midnight - timedelta(days=1)).strftime("%Y-%m-%d"), "tokensByModel": {"claude-a": 1}}, {"date": midnight.strftime("%Y-%m-%d"), "tokensByModel": {"claude-a": 10}}],
+    "modelUsage": {"claude-a": {"inputTokens": 5, "outputTokens": 11 + 100, "cacheReadInputTokens": 50, "cacheCreationInputTokens": 0}}}))
+cost.update()
+older = 5 * 10 + 50 * 1 + 100 * 100
+found = worth.worth()
+[line] = found["engines"]
+assert round(found["month"] * 1e6) == 1000 and round(line["before"] * 1e6) == older + 100, found
+assert (found["about_month"], found["about"], found["since"], line["price"]) == (False, True, old, 5), found
+cost.update()
+assert total() == older + 1100, "the old sums count once"
+later = worth.totals((midnight + timedelta(days=40)).strftime("%Y-%m-%d"))
+assert later["month"] == 0 and round(later["total"] * 1e6) == older + 1100, "a new month begins at 0"
+""")
+
+
+def first_scan_survives_a_restart_and_a_second_process(s):
+    count_costs(s, r"""
+import subprocess
+for n in range(3):
+    write(chats / f"chat-{n}.jsonl", *(said(f"{n}-{i}", 1) for i in range(300)))
+cost.SAVE_BYTES, count, seen = 1, cost.Scan.claude, []
+def dies(self, *args):
+    seen.append(args)
+    if len(seen) == 450:
+        raise KeyboardInterrupt
+    count(self, *args)
+cost.Scan.claude = dies
+try:
+    cost.update()
+    raise AssertionError("not interrupted")
+except KeyboardInterrupt:
+    pass
+assert worth.worth() == {"counting": True} and dollars("chat-0") == 30000 and dollars("chat-1") == 14900
+both = [subprocess.Popen([sys.executable, str(Path(sys.argv[1], "cost.py")), "--scan"], creationflags=d.NO_WINDOW) for _ in range(2)]
+assert [p.wait() for p in both] == [0, 0]
+assert total() == 90000 and [dollars(f"chat-{n}") for n in range(3)] == [30000] * 3
+with sqlite3.connect(cost.RECORD) as db:
+    assert db.execute("select count(*) from done").fetchone() == (1,)
+db.close()
+""")
+
+
+def agy_conversations_are_counted(s):
+    count_costs(s, r"""
+def field(n, value):
+    def varint(v): return bytes([v & 127 | 128]) + varint(v >> 7) if v > 127 else bytes([v])
+    return varint(n << 3) + varint(value) if isinstance(value, int) else varint(n << 3 | 2) + varint(len(value)) + value
+def step(model, new, output, cached): return field(1, field(19, model) + field(4, field(2, new) + field(3, output) + field(5, cached))) + field(2, bytes([1]))
+with sqlite3.connect(talks / "talk.db") as db:
+    db.execute("create table steps (idx integer, metadata blob)")
+    db.execute("create table gen_metadata (idx integer, data blob)")
+    db.execute("insert into steps values (1, ?)", (field(1, field(1, int(NOW))),))
+    db.executemany("insert into gen_metadata values (?, ?)", [(0, step(b"gemini-a-high", 300, 5, 0)), (1, step(b"gemini-a-high", 7, 1, 300))])
+db.close()
+(talks / "broken.db").write_bytes(b"not a database, but long enough to be looked at")
+names = sorted(os.listdir(talks))
+cost.update()
+found = worth.of_task([("talk", 0, ALL)])
+assert round(found["usd"] * 1e6) == 3000 + 500 + 70 + 100 + 300 and not found["about"], found
+assert worth.worth()["total"] and sorted(os.listdir(talks)) == names, "a broken record does not stop the count, and nothing is left next to one"
+""")
+
+
+def one_failed_usage_check_keeps_the_last_numbers(s):
+    usage, good, failed = dashboard.Usage(), [(62, "5h", "9pm")], ["could not read usage - if you are signed out, run: x"]
+    usage.busy = True  # so that nothing is asked for real
+    for rows, age, left in ((failed, 500, 1), (failed, 700, 0), (["not signed in - run: x"], 60, 0), (["not installed"], 60, 0)):
+        usage.show("claude", "Claude", good)
+        usage.at, then = time.time(), time.time() - age
+        usage.accounts["claude"]["at"] = then
+        assert usage.get()["at"] == usage.at
+        usage.show("claude", "Claude", rows)
+        shown = usage.get()
+        assert len(shown["accounts"][0]["windows"]) == left and (shown["at"] == then) == bool(left), (rows, age, shown)
+    usage.show("claude", "Claude", good)
+    assert usage.get()["at"] == usage.at, "new numbers have the time of the check again"
 
 
 def a_viewer_keeps_the_dashboard_running(s):
@@ -1847,6 +2097,11 @@ def bad_config_and_usage_exit_4(s):
     assert s.run(edit=lambda c: c["engines"]["codex"]["write"].append("{session}"))[0] == 4
     assert s.run(edit=lambda c: c["engines"]["codex"].update(resume_args=["{unknown}"]))[0] == 4
     assert s.run(edit=lambda c: c.update(preferences_files="bad"))[0] == 4
+    shipped = json.loads((HERE / "routes.json").read_text(encoding="utf-8"))
+    assert shipped["prices"] == cost.PRICES and "monthly_price_usd" not in shipped and not d.config_problems(shipped)
+    for change in ({"prices": {}}, {"prices": {"checked": "soon", "models": {}}}, {"prices": {"checked": "2026-01-01", "models": {"m": {"input": 1, "cached": "1", "output": 1}}}},
+                   {"monthly_price_usd": 20}, {"monthly_price_usd": {"claude": 0}}, {"monthly_price_usd": {"gpt": 20}}):
+        assert len(d.config_problems({**shipped, **change})) == 1, change
     assert d.read_result(0, '{"type":"thread.started","thread_id":"../bad"}', "", "ok")[-1] is None
     s.logs.write_text("a file where the log directory should be")
     assert s.run(codex="write")[0] == 4 and not (s.cwd / "new.txt").exists(), "must fail before the engine runs"
@@ -2834,7 +3089,9 @@ CASES = [  # the slow ones first, so that the last seconds are not spent waiting
     runs_stop_only_when_it_is_that_run, rules_are_removed_restored_and_added, details_and_reports, subagents_are_shown,
     network_page_only_shows, free_text_on_the_network_page_is_scrubbed, removing_a_device_from_the_link_stops_the_link, devices_wait_to_be_allowed, waiting_devices_are_limited, a_hiccup_of_the_network_is_short,
     nobody_gets_an_answer_before_it_is_clear_where_the_pc_is, only_a_watching_television_keeps_the_pc_awake,
-    usage_is_checked_once_a_minute_or_when_somebody_looks, a_viewer_keeps_the_dashboard_running,
+    usage_is_checked_once_a_minute_or_when_somebody_looks, one_failed_usage_check_keeps_the_last_numbers, a_viewer_keeps_the_dashboard_running,
+    first_scan_survives_a_restart_and_a_second_process, each_claude_request_costs_once, codex_sessions_cost_what_is_new_in_them, several_attempts_are_one_amount,
+    share_of_the_limit_needs_the_window_alone, totals_follow_the_local_month, agy_conversations_are_counted,
     all_engines_fail, subagent_route,
     larger_tasks_need_more_quota, only_agy_is_told_to_ignore_its_plugins,
     low_agy_quota_is_skipped, low_codex_quota_is_skipped, task_args_apply_to_their_task_only,

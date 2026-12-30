@@ -517,7 +517,7 @@ def reduced(state):
     """Only what is listed here leaves the PC: no paths, addresses, prompts, commands or error texts."""
     def agent(a):
         return {
-            **{k: a.get(k) for k in ("id", "kind", "engine", "model", "state", "since", "parent", "usual", "unchanged", "duration", "status", "failure", "until")},
+            **{k: a.get(k) for k in ("id", "kind", "engine", "model", "state", "since", "parent", "usual", "unchanged", "duration", "status", "failure", "until", "cost", "share")},
             "title": public_title(a), "cwd": public_folder(a["cwd"]), "steps": [public_step(step) for step in a["steps"][-1:]],
         }
 
@@ -531,5 +531,6 @@ def reduced(state):
     return {
         **{k: state[k] for k in ("app", "page", "now")}, "memory": "Memory is low" if state["memory"] else "", "agents": [agent(a) for a in state["agents"]], "runs": [run(r) for r in state["runs"]],
         "history": [{"status": "success", "title": public_title(last), "task_type": last["task_type"], "end": last["end"]}] if last else [],
+        "worth": state["worth"] and {k: v for k, v in state["worth"].items() if k in ("counting", "month", "total", "since", "about_month", "about")},
         "usage": {"at": state["usage"]["at"], "accounts": [account(a) for a in state["usage"]["accounts"]]},
     }
